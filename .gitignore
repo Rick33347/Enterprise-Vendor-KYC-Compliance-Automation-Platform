@@ -45,3 +45,10 @@ yarn-error.log*
 .idea/
 .DS_Store
 Thumbs.db
+# Phase 0 & Phase 1 test scripts and generated samples
+backend/generate_phase0_tests.py
+backend/generate_phase1_test.py
+backend/test_samples/
+
+# Uploaded vendor documents saved at runtime
+backend/uploads/
