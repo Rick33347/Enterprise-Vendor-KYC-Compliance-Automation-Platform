@@ -18,7 +18,24 @@ class DocumentExtraction(BaseModel):
         default_factory=list, 
         description="Any critical dates mentioned in the document, such as issue dates, semesters, or expiry dates."
     )
+    tax_id: Optional[str] = Field(
+        default=None,
+        description="Any GSTIN (15 chars), PAN (10 chars), CIN (21 chars), or Tax Registration ID found on the document, or null if none.",
+    )
     confidence_score: int = Field(
         ..., 
         description="Your confidence score from 1 to 100 that this extraction is highly accurate."
     )
+
+class RuleFlag(BaseModel):
+    rule_id: str
+    severity: str
+    message: str
+
+
+class ComplianceReport(BaseModel):
+    status: str
+    compliance_score: int
+    knockout_triggered: list[str] = Field(default_factory=list)
+    flags: list[RuleFlag] = Field(default_factory=list)
+    extracted_data: DocumentExtraction

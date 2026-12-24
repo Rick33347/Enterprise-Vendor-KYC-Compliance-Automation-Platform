@@ -1,10 +1,10 @@
 import os
-import shutil
 import uuid
+import filetype
 from fastapi import APIRouter, UploadFile, File, HTTPException, Depends
 from sqlalchemy.orm import Session
 
-from app.services.document_parser import extract_text_from_pdf
+from app.services.document_parser import extract_text_from_file, DocumentParseError
 from app.services.AI_extractor import extract_structured_data
 from app.services.rule_engine import evaluate_compliance, ComplianceReport
 from app.db.database import get_db
@@ -13,32 +13,57 @@ from app.db.models import EvaluationRecord
 router = APIRouter(prefix="/api/v1", tags=["KYC Compliance"])
 
 UPLOAD_DIR = "uploads"
+ALLOWED_EXTENSIONS = (".pdf", ".jpg", ".jpeg", ".png")
+ALLOWED_MIMES = {"application/pdf", "image/jpeg", "image/png"}
+MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 
 
 @router.post("/evaluate-document", response_model=ComplianceReport)
 async def evaluate_document(
     file: UploadFile = File(...),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
-    if not file.filename or not file.filename.lower().endswith(".pdf"):
-        raise HTTPException(status_code=400, detail="Only PDF files are supported.")
+    if not file.filename or not file.filename.lower().endswith(ALLOWED_EXTENSIONS):
+        raise HTTPException(
+            status_code=400,
+            detail="Only PDF, JPG, JPEG, and PNG files are supported.",
+        )
 
-    temp_filename = f"{uuid.uuid4()}_{file.filename}"
+    contents = await file.read()
+    if not contents:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    if len(contents) > MAX_FILE_SIZE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="File exceeds the maximum allowed size of 10 MB.",
+        )
+
+    kind = filetype.guess(contents)
+    if not kind or kind.mime not in ALLOWED_MIMES:
+        raise HTTPException(
+            status_code=400,
+            detail="File content does not match a valid PDF, JPEG, or PNG signature.",
+        )
+
+    temp_filename = f"{uuid.uuid4()}_{os.path.basename(file.filename)}"
     temp_path = os.path.join(UPLOAD_DIR, temp_filename)
 
     try:
         with open(temp_path, "wb") as buffer:
-            shutil.copyfileobj(file.file, buffer)
+            buffer.write(contents)
 
-        raw_text = extract_text_from_pdf(temp_path)
-        if not raw_text or "Failed to process" in raw_text:
-            raise HTTPException(status_code=422, detail="Could not extract readable text from the PDF.")
+        raw_text = extract_text_from_file(temp_path)
+        if not raw_text:
+            raise HTTPException(
+                status_code=422,
+                detail="Could not extract readable text from the uploaded document.",
+            )
 
         extracted_data = extract_structured_data(raw_text)
         compliance_report = evaluate_compliance(extracted_data)
 
-        # Save evaluation record to SQLite
         db_record = EvaluationRecord(
             filename=file.filename,
             organization_name=extracted_data.organization_name,
@@ -55,6 +80,8 @@ async def evaluate_document(
 
         return compliance_report
 
+    except DocumentParseError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -67,5 +94,4 @@ async def evaluate_document(
 @router.get("/history")
 def get_evaluation_history(db: Session = Depends(get_db)):
     """Returns all past KYC document evaluations, newest first."""
-    records = db.query(EvaluationRecord).order_by(EvaluationRecord.created_at.desc()).all()
-    return records
+    return db.query(EvaluationRecord).order_by(EvaluationRecord.created_at.desc()).all()

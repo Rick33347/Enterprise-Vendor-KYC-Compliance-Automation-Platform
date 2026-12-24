@@ -6,10 +6,15 @@ export default function UploadPage({ onEvaluationComplete }) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
+  const ALLOWED_EXTENSIONS = [".pdf", ".jpg", ".jpeg", ".png"];
+
   const handleFilePick = (pickedFile) => {
     setError("");
-    if (pickedFile && !pickedFile.name.toLowerCase().endsWith(".pdf")) {
-      setError("Only PDF files are supported.");
+    if (!pickedFile) return;
+    const lowerName = pickedFile.name.toLowerCase();
+    const isValid = ALLOWED_EXTENSIONS.some((ext) => lowerName.endsWith(ext));
+    if (!isValid) {
+      setError("Only PDF, JPG, JPEG, and PNG files are supported.");
       setFile(null);
       return;
     }
@@ -27,7 +32,7 @@ export default function UploadPage({ onEvaluationComplete }) {
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!file) {
-      setError("Please select a PDF file first.");
+      setError("Please select a PDF or a image file first.");
       return;
     }
 
@@ -84,18 +89,18 @@ export default function UploadPage({ onEvaluationComplete }) {
           onDrop={handleDrop}
         >
           <div className="dropzone-icon">📄</div>
-          <h3>{file ? file.name : "Drag & drop your PDF here"}</h3>
+          <h3>{file ? file.name : "Drag & drop your PDF or image here"}</h3>
           <p className="subtitle">
             {file
               ? `${(file.size / 1024).toFixed(1)} KB • Ready to evaluate`
-              : "or browse from your computer (PDF only)"}
+              : "or browse from your computer (PDF, JPG, PNG)"}
           </p>
 
           <label className="btn-secondary browse-btn">
-            {file ? "Change File" : "Browse PDF"}
+            {file ? "Change File" : "Browse File"}
             <input
               type="file"
-              accept=".pdf"
+              accept=".pdf,.jpg,.jpeg,.png"
               hidden
               onChange={(e) => handleFilePick(e.target.files[0])}
             />

@@ -64,7 +64,7 @@ export default function ReportDetailPage({ report, onBack }) {
                 cx="52"
                 cy="52"
                 r={radius}
-                stroke="#E4D6C5"
+                stroke="var(--ivory-sand)"
                 strokeWidth="9"
                 fill="none"
               />

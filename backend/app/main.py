@@ -1,6 +1,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.API.router import router as kyc_router
+from app.API.vendors import router as vendors_router
 from app.db.database import engine, Base
 from app.db import models
 
@@ -21,6 +22,7 @@ app.add_middleware(
 )
 
 app.include_router(kyc_router)
+app.include_router(vendors_router)
 
 
 @app.get("/")
