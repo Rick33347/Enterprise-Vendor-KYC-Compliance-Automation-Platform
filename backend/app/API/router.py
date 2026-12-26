@@ -7,12 +7,13 @@ from sqlalchemy.orm import Session
 from app.services.document_parser import extract_text_from_file, DocumentParseError
 from app.services.AI_extractor import extract_structured_data
 from app.services.rule_engine import evaluate_compliance, ComplianceReport
+from app.core.config import UPLOAD_ROOT
 from app.db.database import get_db
 from app.db.models import EvaluationRecord
 
 router = APIRouter(prefix="/api/v1", tags=["KYC Compliance"])
 
-UPLOAD_DIR = "uploads"
+UPLOAD_DIR = str(UPLOAD_ROOT)
 ALLOWED_EXTENSIONS = (".pdf", ".jpg", ".jpeg", ".png")
 ALLOWED_MIMES = {"application/pdf", "image/jpeg", "image/png"}
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
