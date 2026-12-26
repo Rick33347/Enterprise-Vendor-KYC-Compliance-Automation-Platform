@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import RuleFlag from "../components/Ruleflag";
+import RuleFlag from "../components/RuleFlag";
 import SourceInspector from "../components/SourceInspector";
 
-const API_BASE = "http://127.0.0.1:8000/api/v1";
+import { API_BASE } from "../config";
 
 const DOC_TYPE_OPTIONS = [
   { value: "", label: "Auto-detect from document" },

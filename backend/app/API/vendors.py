@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from app.core.config import VENDOR_UPLOAD_ROOT
 from app.db.database import get_db
 from app.db.models import Flag, Vendor, VendorDocument, VendorEvaluation
 from app.schemas.extraction import DocumentExtraction
@@ -29,7 +30,6 @@ from app.services.rule_engine import evaluate_compliance, load_policy
 
 router = APIRouter(prefix="/api/v1/vendors", tags=["Vendors"])
 
-VENDOR_UPLOAD_ROOT = Path("uploads") / "vendors"
 ALLOWED_EXTENSIONS = (".pdf", ".jpg", ".jpeg", ".png")
 ALLOWED_MIMES = {"application/pdf", "image/jpeg", "image/png"}
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB

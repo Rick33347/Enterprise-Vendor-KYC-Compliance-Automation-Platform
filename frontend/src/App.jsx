@@ -7,6 +7,7 @@ import ReportDetailPage from "./pages/ReportDetailPage";
 import VendorsPage from "./pages/VendorsPage";
 import VendorDetailPage from "./pages/VendorDetailPage";
 import "./App.css";
+import { API_BASE } from "./config";
 
 export default function App() {
   const [activePage, setActivePage] = useState("dashboard");
@@ -28,7 +29,7 @@ export default function App() {
 
   const fetchHistory = async () => {
     try {
-      const res = await fetch("http://127.0.0.1:8000/api/v1/history");
+      const res = await fetch(`${API_BASE}/history`);
       if (res.ok) {
         const data = await res.json();
         setHistory(data);
@@ -41,7 +42,7 @@ export default function App() {
   const fetchVendors = async () => {
     setVendorsLoading(true);
     try {
-      const res = await fetch("http://127.0.0.1:8000/api/v1/vendors");
+      const res = await fetch(`${API_BASE}/vendors`);
       if (res.ok) {
         const data = await res.json();
         setVendors(data);

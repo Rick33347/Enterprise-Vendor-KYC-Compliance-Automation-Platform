@@ -1,0 +1,14 @@
+fastapi>=0.115,<1
+uvicorn>=0.30
+sqlalchemy>=2.0,<3
+pydantic>=2.7,<3
+instructor>=1.7
+groq>=0.13
+python-dotenv>=1.0
+python-multipart>=0.0.9
+filetype>=1.2
+rapidfuzz>=3.9,<5
+rapidocr-onnxruntime==1.2.3
+pypdfium2>=5.15,<6
+pillow>=11
+numpy>=1.26

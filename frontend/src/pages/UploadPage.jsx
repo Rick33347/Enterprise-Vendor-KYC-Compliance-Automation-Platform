@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { API_BASE } from "../config";
 
 export default function UploadPage({ onEvaluationComplete }) {
   const [file, setFile] = useState(null);
@@ -43,7 +44,7 @@ export default function UploadPage({ onEvaluationComplete }) {
     formData.append("file", file);
 
     try {
-      const response = await fetch("http://127.0.0.1:8000/api/v1/evaluate-document", {
+      const response = await fetch(`${API_BASE}/evaluate-document`, {
         method: "POST",
         body: formData,
       });
