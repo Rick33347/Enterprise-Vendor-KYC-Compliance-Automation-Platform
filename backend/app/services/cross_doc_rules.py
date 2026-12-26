@@ -19,6 +19,20 @@ SUFFIXES = {
     "M/S": "",
 }
 
+LEGAL_SUFFIXES = {
+    "PRIVATE",
+    "LIMITED",
+    "LLP",
+    "COMPANY",
+    "OPC",
+    "INC",
+    "INCORPORATED",
+    "CORP",
+    "CORPORATION",
+    "LLC",
+    "PLC",
+}
+
 
 def normalize_doc_type(raw_doc_type: str | None) -> str:
     """Map free-text LLM document types into canonical checklist categories."""
@@ -40,27 +54,35 @@ def normalize_doc_type(raw_doc_type: str | None) -> str:
     return "OTHER"
 
 
-
 def norm_name(name: str) -> str:
     tokens = re.sub(r"[^A-Z0-9& ]", " ", (name or "").upper()).split()
     cleaned = [SUFFIXES.get(t, t) for t in tokens]
     return " ".join(t for t in cleaned if t)
 
 
+def _core_name(name: str) -> str:
+    """Normalized name with legal-form suffixes stripped to prevent match inflation."""
+    tokens = [t for t in norm_name(name).split() if t not in LEGAL_SUFFIXES]
+    return " ".join(tokens) if tokens else norm_name(name)
+
+
 def _compact_name(name: str) -> str:
     """Space-stripped fallback for OCR output that drops word boundaries."""
     s = re.sub(r"[^A-Z0-9]", "", norm_name(name))
-    s = re.sub(r"(PVTLTD|PRIVATELTD|PVTLIMITED)$", "PRIVATELIMITED", s)
-    s = re.sub(r"LTD$", "LIMITED", s)
-    return s
+    s = re.sub(r"(PVTLTD|PRIVATELTD|PVTLIMITED|PRIVATELIMITED)$", "", s)
+    s = re.sub(r"(LLP|LTD|LIMITED|OPC|INC|CORP|CORPORATION|LLC|PLC|COMPANY)$", "", s)
+    return s or re.sub(r"[^A-Z0-9]", "", norm_name(name))
 
 
 def names_match(a: str, b: str, threshold: int = 88) -> tuple[bool, int]:
-    token_score = int(fuzz.token_set_ratio(norm_name(a), norm_name(b)))
+    core_a = _core_name(a)
+    core_b = _core_name(b)
+    if not core_a or not core_b:
+        return False, 0
+    sort_score = int(fuzz.token_sort_ratio(core_a, core_b))
     compact_score = int(fuzz.ratio(_compact_name(a), _compact_name(b)))
-    score = max(token_score, compact_score)
+    score = max(sort_score, compact_score)
     return score >= threshold, score
-
 
 
 def evaluate_cross_document_rules(
@@ -178,6 +200,7 @@ def evaluate_cross_document_rules(
             mismatched_docs.append(f"{doc_type}: '{extracted_name}' ({score}% match)")
 
     if mismatched_docs:
+        unique_mismatches = list(dict.fromkeys(mismatched_docs))
         penalty += x_rules.get("name_mismatch_penalty", 25)
         flags.append(
             RuleFlag(
@@ -185,7 +208,7 @@ def evaluate_cross_document_rules(
                 severity="HIGH",
                 message=(
                     f"Name mismatch against declared vendor '{vendor_legal_name}': "
-                    f"{'; '.join(mismatched_docs)}."
+                    f"{'; '.join(unique_mismatches)}."
                 ),
             )
         )

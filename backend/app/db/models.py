@@ -82,7 +82,7 @@ class Flag(Base):
     rule_id = Column(String, nullable=False, index=True)
     severity = Column(String, nullable=False)  # LOW, MEDIUM, HIGH
     message = Column(Text, nullable=False)
-    evidence = Column(Text, nullable=True)
+    evidence = Column(JSON, nullable=True)
 
     evaluation = relationship("VendorEvaluation", back_populates="flags")
     document = relationship("VendorDocument", back_populates="flags")

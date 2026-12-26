@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import RuleFlag from "../components/Ruleflag";
+import SourceInspector from "../components/SourceInspector";
 
 const API_BASE = "http://127.0.0.1:8000/api/v1";
 
@@ -7,10 +8,10 @@ const DOC_TYPE_OPTIONS = [
   { value: "", label: "Auto-detect from document" },
   { value: "PAN", label: "PAN Card" },
   { value: "GST", label: "GST Certificate" },
-  { value: "INCORPORATION", label: "Certificate of Incorporation" },
+  { value: "INCORPORATION", label: "Incorporation Certificate" },
   { value: "TRADE_LICENSE", label: "Trade License" },
   { value: "CANCELLED_CHEQUE", label: "Cancelled Cheque" },
-  { value: "INVOICE", label: "Tax Invoice" },
+  { value: "INVOICE", label: "Invoice" },
   { value: "CONTRACT", label: "Contract" },
   { value: "OTHER", label: "Other" },
 ];
@@ -37,6 +38,33 @@ function getScoreStroke(score, verdict) {
   return "var(--burnt-sienna)";
 }
 
+function parseEvidence(raw) {
+  if (!raw) return null;
+  if (typeof raw === "object" && Array.isArray(raw.bbox)) return raw;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && Array.isArray(parsed.bbox) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function formatOcrBadge(ocrStats) {
+  if (!ocrStats) return null;
+  if (ocrStats.ocr_span_count === 0) {
+    return { label: "Digital PDF", tone: "good" };
+  }
+  const avg = Number(ocrStats.avg_confidence);
+  if (Number.isNaN(avg)) return null;
+  const pct = (avg * 100).toFixed(1);
+  if (avg < 0.65) return { label: `OCR ${pct}%`, tone: "low" };
+  if (avg < 0.8) return { label: `OCR ${pct}%`, tone: "mid" };
+  return { label: `OCR ${pct}%`, tone: "good" };
+}
+
 export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) {
   const [vendor, setVendor] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -52,6 +80,9 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
   const [evaluating, setEvaluating] = useState(false);
   const [evalError, setEvalError] = useState("");
   const [selectedEvalId, setSelectedEvalId] = useState(null);
+
+  const [inspectorDocId, setInspectorDocId] = useState(null);
+  const [activeHighlight, setActiveHighlight] = useState(null);
 
   const fileInputRef = useRef(null);
 
@@ -80,8 +111,33 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
     setEvalError("");
     setSelectedFile(null);
     setDocTypeOverride("");
+    setInspectorDocId(null);
+    setActiveHighlight(null);
     fetchVendorDetail();
   }, [fetchVendorDetail]);
+
+  // Auto-select first document with rendered pages once vendor loads
+  useEffect(() => {
+    if (!vendor?.documents?.length) return;
+    const stillExists = vendor.documents.some((d) => d.id === inspectorDocId);
+    if (!stillExists) {
+      const withPages = vendor.documents.find(
+        (d) => d.extracted_json?._ocr_stats?.render_folder
+      );
+      setInspectorDocId((withPages || vendor.documents[0]).id);
+    }
+  }, [vendor, inspectorDocId]);
+
+  const scrollToInspector = () => {
+    const el = document.getElementById("source-inspector");
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  };
+
+  const inspectEvidence = (docId, highlight, shouldScroll = true) => {
+    setInspectorDocId(docId);
+    setActiveHighlight(highlight);
+    if (shouldScroll) scrollToInspector();
+  };
 
   const handleFilePick = (file) => {
     if (!file) return;
@@ -118,6 +174,8 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
       }
 
       setLastUpload(data);
+      setInspectorDocId(data.id);
+      setActiveHighlight(null);
       setSelectedFile(null);
       setDocTypeOverride("");
       if (fileInputRef.current) fileInputRef.current.value = "";
@@ -154,11 +212,7 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
   };
 
   if (loading) {
-    return (
-      <div className="card empty-state">
-        Loading vendor profile...
-      </div>
-    );
+    return <div className="card empty-state">Loading vendor profile...</div>;
   }
 
   if (loadError || !vendor) {
@@ -179,12 +233,18 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
   const latestEval = vendor.evaluations[0] || null;
   const activeEval =
     vendor.evaluations.find((ev) => ev.id === selectedEvalId) || latestEval;
-  const isViewingHistorical =
-    Boolean(activeEval && latestEval && activeEval.id !== latestEval.id);
+  const isViewingHistorical = Boolean(
+    activeEval && latestEval && activeEval.id !== latestEval.id
+  );
 
   const docsById = new Map(vendor.documents.map((d) => [d.id, d]));
-  const crossFlags = (activeEval?.flags || []).filter((f) => f.document_id === null);
-  const docFlags = (activeEval?.flags || []).filter((f) => f.document_id !== null);
+  const inspectedDoc = docsById.get(inspectorDocId) || null;
+  const crossFlags = (activeEval?.flags || []).filter(
+    (f) => f.document_id === null
+  );
+  const docFlags = (activeEval?.flags || []).filter(
+    (f) => f.document_id !== null
+  );
 
   const checklist = vendor.checklist;
   const score = activeEval ? activeEval.score : null;
@@ -231,8 +291,8 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
             </span>
           </div>
           <p className="subtitle">
-            Vendor #{vendor.id} · Created {formatDateTime(vendor.created_at)} · Updated{" "}
-            {formatDateTime(vendor.updated_at)}
+            Vendor #{vendor.id} · Created {formatDateTime(vendor.created_at)} ·
+            Updated {formatDateTime(vendor.updated_at)}
           </p>
         </div>
 
@@ -270,7 +330,9 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
           <div className="metrics-grid">
             <div className="metric-box">
               <span className="metric-label">
-                {isViewingHistorical ? `Verdict (Run #${activeEval.id})` : "Latest Verdict"}
+                {isViewingHistorical
+                  ? `Verdict (Run #${activeEval.id})`
+                  : "Latest Verdict"}
               </span>
               <span className="metric-value">
                 {activeEval ? formatLabel(activeEval.verdict) : "Not Evaluated"}
@@ -286,7 +348,9 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
             </div>
             <div className="metric-box">
               <span className="metric-label">Policy Version</span>
-              <span className="metric-value">{activeEval?.policy_version || "—"}</span>
+              <span className="metric-value">
+                {activeEval?.policy_version || "—"}
+              </span>
             </div>
           </div>
         </div>
@@ -323,7 +387,9 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
                 const isReceived = checklist.received.includes(reqType);
                 return (
                   <div className="checklist-row" key={reqType}>
-                    <span className="checklist-doc-name">{formatLabel(reqType)}</span>
+                    <span className="checklist-doc-name">
+                      {formatLabel(reqType)}
+                    </span>
                     <span
                       className={`checklist-badge ${
                         isReceived ? "received" : "missing"
@@ -391,7 +457,9 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
               >
                 <div className="dropzone-icon">📄</div>
                 <h3>
-                  {selectedFile ? selectedFile.name : "Drop PDF, JPG, or PNG here"}
+                  {selectedFile
+                    ? selectedFile.name
+                    : "Drop PDF, JPG, or PNG here"}
                 </h3>
                 <p className="subtitle">Max 10 MB · Magic-byte verified</p>
                 <input
@@ -428,13 +496,35 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
                   <span className="subtle-meta">{lastUpload.filename}</span>
                 </div>
                 <p className="subtle-meta">
-                  Preview checks only — click <strong>Run Evaluation</strong> above to update the vendor score and cross-document rules.
+                  Preview checks only — click <strong>Run Evaluation</strong>{" "}
+                  above to update the vendor score and cross-document rules.
                 </p>
                 {lastUpload.preview_flags?.length > 0 ? (
                   <div className="preview-flags-list">
-                    {lastUpload.preview_flags.map((flag, idx) => (
-                      <RuleFlag key={`${flag.rule_id}-${idx}`} flag={flag} />
-                    ))}
+                    {lastUpload.preview_flags.map((flag, idx) => {
+                      const ev = parseEvidence(flag.evidence);
+                      return (
+                        <div key={`${flag.rule_id}-${idx}`} className="flag-with-action">
+                          <RuleFlag flag={flag} />
+                          {ev && (
+                            <button
+                              type="button"
+                              className="evidence-jump-btn"
+                              onClick={() =>
+                                inspectEvidence(lastUpload.id, {
+                                  id: `preview-${lastUpload.id}-${flag.rule_id}-${idx}`,
+                                  kind: "flag",
+                                  label: flag.rule_id,
+                                  evidence: ev,
+                                })
+                              }
+                            >
+                              Show on document (p.{ev.page})
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
                   </div>
                 ) : (
                   <p className="no-flags">✓ No per-document preview flags.</p>
@@ -444,8 +534,16 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
           </section>
         </div>
 
-        {/* Right Column: Flags + Documents + Eval History */}
+        {/* Right Column: Source Inspector + Flags + Documents + Eval History */}
         <div className="vendor-col">
+          <SourceInspector
+            apiBase={API_BASE}
+            vendorId={vendor.id}
+            doc={inspectedDoc}
+            activeHighlight={activeHighlight}
+            onSelectFieldBox={(docId, box) => inspectEvidence(docId, box, false)}
+          />
+
           <section className="card flags-section">
             <div className="card-header-row">
               <h2>
@@ -466,7 +564,8 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
             {!activeEval ? (
               <p className="subtle-meta">
                 No evaluation run yet. Upload vendor documents and click{" "}
-                <strong>Run Evaluation</strong> to inspect cross-document and registry rules.
+                <strong>Run Evaluation</strong> to inspect cross-document and
+                registry rules.
               </p>
             ) : activeEval.flags.length === 0 ? (
               <p className="no-flags">
@@ -476,7 +575,9 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
               <>
                 {crossFlags.length > 0 && (
                   <div className="flags-group">
-                    <h3 className="flags-group-title">Cross-Document & Checklist Rules</h3>
+                    <h3 className="flags-group-title">
+                      Cross-Document & Checklist Rules
+                    </h3>
                     {crossFlags.map((flag) => (
                       <RuleFlag key={flag.id} flag={flag} />
                     ))}
@@ -488,12 +589,31 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
                     <h3 className="flags-group-title">Document-Level Rules</h3>
                     {docFlags.map((flag) => {
                       const doc = docsById.get(flag.document_id);
+                      const ev = parseEvidence(flag.evidence);
                       return (
                         <div key={flag.id} className="flag-with-doc">
-                          <div className="flag-doc-ref">
-                            {doc
-                              ? `${formatLabel(doc.doc_type)} · ${doc.filename}`
-                              : `Document #${flag.document_id}`}
+                          <div className="flag-doc-ref-row">
+                            <span className="flag-doc-ref">
+                              {doc
+                                ? `${formatLabel(doc.doc_type)} · ${doc.filename}`
+                                : `Document #${flag.document_id}`}
+                            </span>
+                            {ev && doc && (
+                              <button
+                                type="button"
+                                className="evidence-jump-btn"
+                                onClick={() =>
+                                  inspectEvidence(doc.id, {
+                                    id: `flag-${flag.id}`,
+                                    kind: "flag",
+                                    label: flag.rule_id,
+                                    evidence: ev,
+                                  })
+                                }
+                              >
+                                Highlight p.{ev.page}
+                              </button>
+                            )}
                           </div>
                           <RuleFlag flag={flag} />
                         </div>
@@ -511,55 +631,180 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
             </div>
 
             {vendor.documents.length === 0 ? (
-              <p className="subtle-meta">No documents attached to this vendor yet.</p>
+              <p className="subtle-meta">
+                No documents attached to this vendor yet.
+              </p>
             ) : (
               <div className="doc-card-list">
                 {vendor.documents.map((doc) => {
                   const ext = doc.extracted_json || {};
+                  const ev = ext._evidence || {};
+                  const ocrBadge = formatOcrBadge(ext._ocr_stats);
+                  const isInspected = inspectorDocId === doc.id;
+
+                  const fieldRows = [
+                    {
+                      key: "organization_name",
+                      label: "Organization",
+                      value: ext.organization_name || "—",
+                      evidence: parseEvidence(ev.organization_name),
+                    },
+                    {
+                      key: "tax_id",
+                      label: "Tax / Registry ID",
+                      value: ext.tax_id || "—",
+                      evidence: parseEvidence(ev.tax_id),
+                    },
+                    {
+                      key: "document_type",
+                      label: "Detected Type",
+                      value: ext.document_type || "—",
+                      evidence: parseEvidence(ev.document_type),
+                    },
+                    {
+                      key: "confidence_score",
+                      label: "AI Confidence",
+                      value:
+                        ext.confidence_score !== undefined
+                          ? `${ext.confidence_score}%`
+                          : "—",
+                      evidence: null,
+                    },
+                  ];
+
+                  const dateEntries = Object.entries(ev.important_dates || {});
+
                   return (
-                    <div key={doc.id} className="doc-item-card">
+                    <div
+                      key={doc.id}
+                      className={`doc-item-card ${
+                        isInspected ? "doc-item-active" : ""
+                      }`}
+                    >
                       <div className="doc-item-top">
                         <div>
                           <div className="doc-title-line">
                             <span className="doc-type-chip">{doc.doc_type}</span>
                             <span className="filename-cell">{doc.filename}</span>
+                            {ocrBadge && (
+                              <span
+                                className={`ocr-badge ocr-tone-${ocrBadge.tone}`}
+                              >
+                                {ocrBadge.label}
+                              </span>
+                            )}
                           </div>
                           <div className="subtle-meta">
-                            Doc #{doc.id} · Uploaded {formatDateTime(doc.created_at)}
+                            Doc #{doc.id} · Uploaded{" "}
+                            {formatDateTime(doc.created_at)}
                           </div>
                         </div>
+
+                        <button
+                          type="button"
+                          className={`btn-view ${isInspected ? "btn-view-active" : ""}`}
+                          onClick={() => {
+                            setInspectorDocId(doc.id);
+                            setActiveHighlight(null);
+                            scrollToInspector();
+                          }}
+                        >
+                          {isInspected ? "Inspecting" : "Inspect"}
+                        </button>
                       </div>
 
-                      <details className="doc-json-toggle">
+                      <details className="doc-json-toggle" open={isInspected}>
                         <summary>View Extracted Fields</summary>
                         <div className="doc-details-grid">
-                          <div>
-                            <span className="metric-label">Organization</span>
-                            <span className="doc-detail-val">
-                              {ext.organization_name || "—"}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="metric-label">Tax / Registry ID</span>
-                            <span className="doc-detail-val">
-                              {ext.tax_id || "—"}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="metric-label">Detected Type</span>
-                            <span className="doc-detail-val">
-                              {ext.document_type || "—"}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="metric-label">AI Confidence</span>
-                            <span className="doc-detail-val">
-                              {ext.confidence_score !== undefined
-                                ? `${ext.confidence_score}%`
-                                : "—"}
-                            </span>
-                          </div>
+                          {fieldRows.map((row) => {
+                            const highlightId = `field-${row.key}`;
+                            const isActive =
+                              isInspected && activeHighlight?.id === highlightId;
+
+                            if (!row.evidence) {
+                              return (
+                                <div key={row.key} className="doc-detail-tile">
+                                  <span className="metric-label">
+                                    {row.label}
+                                  </span>
+                                  <span className="doc-detail-val">
+                                    {row.value}
+                                  </span>
+                                </div>
+                              );
+                            }
+
+                            return (
+                              <button
+                                key={row.key}
+                                type="button"
+                                className={`doc-detail-tile doc-detail-clickable ${
+                                  isActive ? "active" : ""
+                                }`}
+                                onClick={() =>
+                                  inspectEvidence(doc.id, {
+                                    id: highlightId,
+                                    kind: "field",
+                                    fieldKey: row.key,
+                                    label: row.label,
+                                    evidence: row.evidence,
+                                  })
+                                }
+                              >
+                                <span className="detail-tile-top">
+                                  <span className="metric-label">
+                                    {row.label}
+                                  </span>
+                                  <span className="mini-conf">
+                                    {row.evidence.source === "pdf_text"
+                                      ? "PDF"
+                                      : `${(row.evidence.ocr_confidence * 100).toFixed(0)}%`}
+                                  </span>
+                                </span>
+                                <span className="doc-detail-val">
+                                  {row.value}
+                                </span>
+                              </button>
+                            );
+                          })}
                         </div>
+
+                        {dateEntries.length > 0 && (
+                          <div className="doc-date-chips">
+                            <span className="metric-label">
+                              Important Dates (click to highlight)
+                            </span>
+                            <div className="extra-chip-row">
+                              {dateEntries.map(([dateStr, rawEv]) => {
+                                const dEv = parseEvidence(rawEv);
+                                if (!dEv) return null;
+                                const hId = `field-date-${dateStr}`;
+                                const isActive =
+                                  isInspected && activeHighlight?.id === hId;
+                                return (
+                                  <button
+                                    key={dateStr}
+                                    type="button"
+                                    className={`evidence-jump-btn ${
+                                      isActive ? "active" : ""
+                                    }`}
+                                    onClick={() =>
+                                      inspectEvidence(doc.id, {
+                                        id: hId,
+                                        kind: "field",
+                                        fieldKey: "important_dates",
+                                        label: `Date (${dateStr})`,
+                                        evidence: dEv,
+                                      })
+                                    }
+                                  >
+                                    {dateStr} · p.{dEv.page}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
                       </details>
                     </div>
                   );
@@ -591,7 +836,9 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
                       return (
                         <tr
                           key={ev.id}
-                          className={`eval-row ${isActive ? "eval-row-active" : ""}`}
+                          className={`eval-row ${
+                            isActive ? "eval-row-active" : ""
+                          }`}
                           onClick={() => setSelectedEvalId(ev.id)}
                         >
                           <td>
@@ -602,13 +849,17 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
                           </td>
                           <td>{ev.score}/100</td>
                           <td>
-                            <span className={`status-pill status-${ev.verdict.toLowerCase()}`}>
+                            <span
+                              className={`status-pill status-${ev.verdict.toLowerCase()}`}
+                            >
                               {formatLabel(ev.verdict)}
                             </span>
                           </td>
                           <td>{ev.flags.length}</td>
                           <td>{ev.policy_version}</td>
-                          <td className="timestamp-cell">{formatDateTime(ev.created_at)}</td>
+                          <td className="timestamp-cell">
+                            {formatDateTime(ev.created_at)}
+                          </td>
                         </tr>
                       );
                     })}

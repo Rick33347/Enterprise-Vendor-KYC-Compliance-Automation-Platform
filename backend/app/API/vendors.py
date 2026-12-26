@@ -1,10 +1,13 @@
 import os
+import re
+import shutil
 import uuid
 from pathlib import Path
 from typing import Optional
 
 import filetype
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.db.database import get_db
@@ -20,7 +23,8 @@ from app.schemas.vendor import (
 )
 from app.services.AI_extractor import extract_structured_data
 from app.services.cross_doc_rules import evaluate_cross_document_rules, normalize_doc_type
-from app.services.document_parser import DocumentParseError, extract_text_from_file
+from app.services.document_parser import DocumentParseError, parse_document
+from app.services.evidence_service import build_field_evidence
 from app.services.rule_engine import evaluate_compliance, load_policy
 
 router = APIRouter(prefix="/api/v1/vendors", tags=["Vendors"])
@@ -29,8 +33,9 @@ VENDOR_UPLOAD_ROOT = Path("uploads") / "vendors"
 ALLOWED_EXTENSIONS = (".pdf", ".jpg", ".jpeg", ".png")
 ALLOWED_MIMES = {"application/pdf", "image/jpeg", "image/png"}
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
+_HEX_UUID_RE = re.compile(r"^[0-9a-f]{32}$")
 
-# Match these values to the approved document-type whitelist in backend/app/config/policy.json
+# Values aligned with approved_document_types.whitelist in backend/app/config/policy.json
 CANONICAL_TO_POLICY_LABEL = {
     "GST": "GST Certificate",
     "PAN": "PAN Card",
@@ -160,6 +165,70 @@ def get_vendor_checklist(vendor_id: int, db: Session = Depends(get_db)):
     return _build_checklist(vendor, policy)
 
 
+@router.get("/{vendor_id}/documents/{doc_id}/pages/{page_num}")
+def get_document_page_image(
+    vendor_id: int,
+    doc_id: int,
+    page_num: int,
+    db: Session = Depends(get_db),
+):
+    """Safely serve a rendered PNG page image for bounding-box source highlighting."""
+    if page_num < 1:
+        raise HTTPException(status_code=400, detail="page_num must be >= 1.")
+
+    vendor = _get_vendor_or_404(vendor_id, db)
+    doc = (
+        db.query(VendorDocument)
+        .filter(VendorDocument.id == doc_id, VendorDocument.vendor_id == vendor.id)
+        .first()
+    )
+    if not doc:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Document {doc_id} not found for vendor {vendor_id}.",
+        )
+
+    ocr_stats = (doc.extracted_json or {}).get("_ocr_stats") or {}
+    render_folder = ocr_stats.get("render_folder", "")
+    if not isinstance(render_folder, str) or not _HEX_UUID_RE.fullmatch(render_folder):
+        raise HTTPException(
+            status_code=404,
+            detail="Rendered page images are unavailable for this document (uploaded before Phase 2).",
+        )
+
+    pages = ocr_stats.get("pages") or []
+    expected_name = f"page_{page_num}.png"
+    matching_page = next(
+        (
+            p
+            for p in pages
+            if p.get("page_num") == page_num and p.get("image_filename") == expected_name
+        ),
+        None,
+    )
+    if not matching_page:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Page {page_num} not found for document {doc_id}.",
+        )
+
+    root_resolved = VENDOR_UPLOAD_ROOT.resolve()
+    image_path = (
+        root_resolved / str(vendor.id) / "pages" / render_folder / expected_name
+    ).resolve()
+    if root_resolved not in image_path.parents or not image_path.is_file():
+        raise HTTPException(
+            status_code=404,
+            detail="Rendered page image file is missing on disk.",
+        )
+
+    return FileResponse(
+        path=str(image_path),
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
+
+
 @router.post("/{vendor_id}/documents", response_model=VendorDocumentUploadOut, status_code=201)
 async def upload_vendor_document(
     vendor_id: int,
@@ -168,8 +237,8 @@ async def upload_vendor_document(
     db: Session = Depends(get_db),
 ):
     """
-    Parses, extracts, and runs preview validation for a single vendor document.
-    Does not compute or save a vendor-level verdict.
+    Renders page PNGs, extracts OCR spans + bounding boxes, grounds LLM fields
+    back to source spans, and runs preview validation. Does not save a verdict.
     """
     vendor = _get_vendor_or_404(vendor_id, db)
 
@@ -199,21 +268,26 @@ async def upload_vendor_document(
     vendor_dir = VENDOR_UPLOAD_ROOT / str(vendor.id)
     vendor_dir.mkdir(parents=True, exist_ok=True)
     safe_name = os.path.basename(file.filename)
-    save_path = vendor_dir / f"{uuid.uuid4()}_{safe_name}"
+    doc_stem = uuid.uuid4().hex
+    save_path = vendor_dir / f"{doc_stem}_{safe_name}"
+    render_dir = vendor_dir / "pages" / doc_stem
 
     saved_successfully = False
     try:
         with open(save_path, "wb") as buffer:
             buffer.write(contents)
 
-        raw_text = extract_text_from_file(str(save_path))
-        if not raw_text:
+        parsed_doc = parse_document(str(save_path), render_dir=render_dir)
+        if not parsed_doc.raw_text:
             raise HTTPException(
                 status_code=422,
                 detail="Could not extract readable text from the uploaded document.",
             )
 
-        extracted: DocumentExtraction = extract_structured_data(raw_text)
+        extracted: DocumentExtraction = extract_structured_data(parsed_doc.raw_text)
+        evidence_map = build_field_evidence(extracted, parsed_doc)
+        ocr_stats = parsed_doc.to_ocr_stats()
+        ocr_stats["render_folder"] = doc_stem
 
         manual_type = (doc_type or "").strip()
         if manual_type and manual_type.lower() != "string":
@@ -222,14 +296,22 @@ async def upload_vendor_document(
             canonical_type = normalize_doc_type(extracted.document_type)
 
         eval_extracted = _apply_canonical_label(extracted, canonical_type)
-        preview_report = evaluate_compliance(eval_extracted)
+        preview_report = evaluate_compliance(
+            eval_extracted,
+            evidence=evidence_map,
+            ocr_stats=ocr_stats,
+        )
+
+        stored_extracted = extracted.model_dump()
+        stored_extracted["_evidence"] = evidence_map
+        stored_extracted["_ocr_stats"] = ocr_stats
 
         record = VendorDocument(
             vendor_id=vendor.id,
             filename=safe_name,
             doc_type=canonical_type,
             file_ref=str(save_path),
-            extracted_json=extracted.model_dump(),
+            extracted_json=stored_extracted,
         )
         db.add(record)
         db.commit()
@@ -254,8 +336,11 @@ async def upload_vendor_document(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Document processing error: {str(e)}")
     finally:
-        if not saved_successfully and save_path.exists():
-            os.remove(save_path)
+        if not saved_successfully:
+            if save_path.exists():
+                os.remove(save_path)
+            if render_dir.exists():
+                shutil.rmtree(render_dir, ignore_errors=True)
 
 
 @router.post("/{vendor_id}/evaluate", response_model=VendorEvaluationOut, status_code=201)
@@ -266,7 +351,8 @@ def evaluate_vendor(
 ):
     """
     Evaluates all uploaded documents for a vendor plus cross-document consistency rules.
-    Persists a VendorEvaluation and normalized Flag rows, and updates vendor.status.
+    Persists a VendorEvaluation and normalized Flag rows (including bounding-box evidence),
+    and updates vendor.status.
     """
     vendor = _get_vendor_or_404(vendor_id, db)
     if not vendor.documents:
@@ -301,12 +387,22 @@ def evaluate_vendor(
     ]
 
     total_penalty = cross_penalty
-    collected_flags: list[tuple[Optional[int], str, str, str]] = []  # (doc_id, rule_id, severity, message)
+    # (document_id, rule_id, severity, message, evidence_dict)
+    collected_flags: list[tuple[Optional[int], str, str, str, Optional[dict]]] = []
 
     for doc in vendor.documents:
-        extracted = DocumentExtraction(**doc.extracted_json)
+        raw_json = doc.extracted_json or {}
+        evidence_map = raw_json.get("_evidence")
+        ocr_stats = raw_json.get("_ocr_stats")
+        clean_fields = {k: v for k, v in raw_json.items() if not k.startswith("_")}
+
+        extracted = DocumentExtraction(**clean_fields)
         eval_extracted = _apply_canonical_label(extracted, doc.doc_type)
-        doc_report = evaluate_compliance(eval_extracted)
+        doc_report = evaluate_compliance(
+            eval_extracted,
+            evidence=evidence_map,
+            ocr_stats=ocr_stats,
+        )
         doc_penalty = max(0, base_score - doc_report.compliance_score)
 
         cleaned_tax_id = (extracted.tax_id or "").strip().upper().replace(" ", "")
@@ -319,20 +415,32 @@ def evaluate_vendor(
             if flag.rule_id == "L2_GSTIN_CHECKSUM_FAIL" and gstin_was_repaired:
                 doc_penalty = max(0, doc_penalty - checksum_fail_penalty)
                 continue
-            collected_flags.append((doc.id, flag.rule_id, flag.severity, flag.message))
+            collected_flags.append(
+                (
+                    doc.id,
+                    flag.rule_id,
+                    flag.severity,
+                    flag.message,
+                    flag.evidence.model_dump() if flag.evidence else None,
+                )
+            )
 
         total_penalty += doc_penalty
 
     for flag in cross_flags:
-        collected_flags.append((None, flag.rule_id, flag.severity, flag.message))
+        collected_flags.append((None, flag.rule_id, flag.severity, flag.message, None))
 
     score = max(0, min(100, base_score - total_penalty))
 
     knockout_set = set(policy.get("knockout_rules", []))
     review_set = set(policy.get("review_required_rules", []))
 
-    knockout_triggered = sorted({rule_id for _, rule_id, _, _ in collected_flags if rule_id in knockout_set})
-    review_triggered = sorted({rule_id for _, rule_id, _, _ in collected_flags if rule_id in review_set})
+    knockout_triggered = sorted(
+        {rule_id for _, rule_id, _, _, _ in collected_flags if rule_id in knockout_set}
+    )
+    review_triggered = sorted(
+        {rule_id for _, rule_id, _, _, _ in collected_flags if rule_id in review_set}
+    )
 
     thresholds = policy["verdict_thresholds"]
     if knockout_triggered:
@@ -362,7 +470,7 @@ def evaluate_vendor(
     db.add(evaluation)
     db.flush()
 
-    for document_id, rule_id, severity, message in collected_flags:
+    for document_id, rule_id, severity, message, evidence in collected_flags:
         db.add(
             Flag(
                 evaluation_id=evaluation.id,
@@ -370,7 +478,7 @@ def evaluate_vendor(
                 rule_id=rule_id,
                 severity=severity,
                 message=message,
-                evidence=None,
+                evidence=evidence,
             )
         )
 

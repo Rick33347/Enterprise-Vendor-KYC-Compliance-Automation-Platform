@@ -1,5 +1,5 @@
 {
-  "policy_version": "1.1.0",
+  "policy_version": "1.2.0",
   "base_score": 100,
   "verdict_thresholds": {
     "approved_min_score": 80,
@@ -16,7 +16,8 @@
     "X_PAN_GSTIN_MISMATCH"
   ],
   "review_required_rules": [
-    "L2_GSTIN_CHECKSUM_FAIL"
+    "L2_GSTIN_CHECKSUM_FAIL",
+    "LOW_OCR_CONFIDENCE"
   ],
   "rules": {
     "cross_document_rules": {
@@ -26,6 +27,13 @@
       "name_mismatch_penalty": 25,
       "entity_mismatch_penalty": 20,
       "missing_required_doc_penalty": 15
+    },
+    "ocr_confidence": {
+      "enabled": true,
+      "min_acceptable": 0.80,
+      "critical_low": 0.65,
+      "medium_penalty": 10,
+      "high_penalty": 25
     },
     "confidence": {
       "enabled": true,
@@ -42,18 +50,18 @@
       "enabled": true,
       "whitelist": [
         "invoice",
-      "gst",
-      "gst certificate",
-      "gst registration certificate",
-      "pan",
-      "pan card",
-      "trade license",
-      "license",
-      "contract",
-      "incorporation certificate",
-      "certificate of incorporation",
-      "tax certificate",
-      "cancelled cheque"
+        "gst",
+        "gst certificate",
+        "gst registration certificate",
+        "pan",
+        "pan card",
+        "trade license",
+        "license",
+        "contract",
+        "incorporation certificate",
+        "certificate of incorporation",
+        "tax certificate",
+        "cancelled cheque"
       ],
       "penalty": 35
     },

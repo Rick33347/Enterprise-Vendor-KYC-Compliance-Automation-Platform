@@ -2,8 +2,14 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
+from typing import Optional
 
-from app.schemas.extraction import ComplianceReport, DocumentExtraction, RuleFlag
+from app.schemas.extraction import (
+    ComplianceReport,
+    DocumentExtraction,
+    FieldEvidence,
+    RuleFlag,
+)
 from app.services.verification_service import screen_sanctions, verify_tax_registry
 
 POLICY_PATH = Path(__file__).resolve().parent.parent / "config" / "policy.json"
@@ -15,18 +21,86 @@ def load_policy() -> dict:
         return json.load(f)
 
 
-def evaluate_compliance(extracted: DocumentExtraction) -> ComplianceReport:
+def _parse_evidence(raw: Optional[dict]) -> Optional[FieldEvidence]:
+    if not raw or not isinstance(raw, dict):
+        return None
+    try:
+        return FieldEvidence(**raw)
+    except Exception:
+        return None
+
+
+def evaluate_compliance(
+    extracted: DocumentExtraction,
+    evidence: Optional[dict] = None,
+    ocr_stats: Optional[dict] = None,
+) -> ComplianceReport:
     policy = load_policy()
     rules = policy["rules"]
 
     score = policy.get("base_score", 100)
     flags: list[RuleFlag] = []
 
+    ev_map = evidence or {}
+    org_ev = _parse_evidence(ev_map.get("organization_name"))
+    tax_ev = _parse_evidence(ev_map.get("tax_id"))
+    doc_type_ev = _parse_evidence(ev_map.get("document_type"))
+    dates_ev = ev_map.get("important_dates") or {}
+
     # ---------------------------------------------------------
     # LAYER 1: Document Hygiene & Triage
     # ---------------------------------------------------------
 
-    # 1. AI Extraction Confidence Rule
+    # 1a. Real OCR Confidence Rule (runs only on OCR'd pages)
+    ocr_rule = rules.get("ocr_confidence", {})
+    if ocr_rule.get("enabled", True) and ocr_stats and ocr_stats.get("ocr_span_count", 0) > 0:
+        candidates: list[tuple[str, float, Optional[FieldEvidence]]] = []
+
+        avg_conf = ocr_stats.get("avg_confidence")
+        if avg_conf is not None:
+            candidates.append(
+                ("document average", float(avg_conf), _parse_evidence(ocr_stats.get("lowest_span")))
+            )
+
+        if org_ev is not None and org_ev.source == "ocr":
+            candidates.append(("organization_name", float(org_ev.ocr_confidence), org_ev))
+
+        if tax_ev is not None and tax_ev.source == "ocr":
+            candidates.append(("tax_id", float(tax_ev.ocr_confidence), tax_ev))
+
+        if candidates:
+            worst_label, worst_conf, worst_ev = min(candidates, key=lambda item: item[1])
+            critical_low = float(ocr_rule.get("critical_low", 0.65))
+            min_acceptable = float(ocr_rule.get("min_acceptable", 0.80))
+
+            if worst_conf < critical_low:
+                score -= ocr_rule.get("high_penalty", 25)
+                flags.append(
+                    RuleFlag(
+                        rule_id="LOW_OCR_CONFIDENCE",
+                        severity="HIGH",
+                        message=(
+                            f"OCR confidence on {worst_label} ({worst_conf * 100:.1f}%) is below "
+                            f"the critical threshold of {critical_low * 100:.0f}%. Manual verification required."
+                        ),
+                        evidence=worst_ev,
+                    )
+                )
+            elif worst_conf < min_acceptable:
+                score -= ocr_rule.get("medium_penalty", 10)
+                flags.append(
+                    RuleFlag(
+                        rule_id="MODERATE_OCR_CONFIDENCE",
+                        severity="MEDIUM",
+                        message=(
+                            f"OCR confidence on {worst_label} ({worst_conf * 100:.1f}%) is below "
+                            f"the policy target of {min_acceptable * 100:.0f}%."
+                        ),
+                        evidence=worst_ev,
+                    )
+                )
+
+    # 1b. AI Extraction Confidence Rule
     conf_rule = rules.get("confidence", {})
     if conf_rule.get("enabled", True):
         conf = extracted.confidence_score
@@ -85,6 +159,7 @@ def evaluate_compliance(extracted: DocumentExtraction) -> ComplianceReport:
                         f"Document type '{extracted.document_type}' is not in the "
                         f"approved KYC policy whitelist."
                     ),
+                    evidence=doc_type_ev,
                 )
             )
 
@@ -93,11 +168,15 @@ def evaluate_compliance(extracted: DocumentExtraction) -> ComplianceReport:
     if date_rule.get("enabled", True):
         current_year = datetime.now().year
         max_age = date_rule["max_age_years"]
-        years_found = []
+        years_found: list[int] = []
+        year_to_date: dict[int, str] = {}
 
         for date_str in extracted.important_dates or []:
             matches = re.findall(r"\b(19\d{2}|20\d{2})\b", str(date_str))
-            years_found.extend(int(y) for y in matches)
+            for y in matches:
+                year_int = int(y)
+                years_found.append(year_int)
+                year_to_date.setdefault(year_int, str(date_str))
 
         if not years_found:
             score -= date_rule["missing_date_penalty"]
@@ -112,6 +191,7 @@ def evaluate_compliance(extracted: DocumentExtraction) -> ComplianceReport:
             most_recent_year = max(years_found)
             if current_year - most_recent_year > max_age:
                 score -= date_rule["stale_penalty"]
+                stale_date_key = year_to_date.get(most_recent_year, "")
                 flags.append(
                     RuleFlag(
                         rule_id="STALE_DOCUMENT",
@@ -120,6 +200,7 @@ def evaluate_compliance(extracted: DocumentExtraction) -> ComplianceReport:
                             f"Most recent document year ({most_recent_year}) exceeds "
                             f"the maximum policy age of {max_age} years."
                         ),
+                        evidence=_parse_evidence(dates_ev.get(stale_date_key)),
                     )
                 )
 
@@ -147,6 +228,7 @@ def evaluate_compliance(extracted: DocumentExtraction) -> ComplianceReport:
                     rule_id="L2_GSTIN_CHECKSUM_FAIL",
                     severity="HIGH",
                     message=reg_result["detail"],
+                    evidence=tax_ev,
                 )
             )
         elif reg_status == "INVALID_FORMAT":
@@ -156,6 +238,7 @@ def evaluate_compliance(extracted: DocumentExtraction) -> ComplianceReport:
                     rule_id="L2_INVALID_REGISTRY_ID",
                     severity="MEDIUM",
                     message=reg_result["detail"],
+                    evidence=tax_ev,
                 )
             )
         elif reg_status == "CANCELLED":
@@ -165,6 +248,7 @@ def evaluate_compliance(extracted: DocumentExtraction) -> ComplianceReport:
                     rule_id="L2_CANCELLED_REGISTRY_ID",
                     severity="HIGH",
                     message=reg_result["detail"],
+                    evidence=tax_ev,
                 )
             )
 
@@ -184,6 +268,7 @@ def evaluate_compliance(extracted: DocumentExtraction) -> ComplianceReport:
                         f"Organization '{extracted.organization_name}' matched a "
                         f"sanctions/defaulter watchlist entry ('{screen_result['matched_term']}')."
                     ),
+                    evidence=org_ev,
                 )
             )
 

@@ -29,7 +29,8 @@ class FlagOut(BaseModel):
     rule_id: str
     severity: str
     message: str
-    evidence: Optional[str] = None
+    evidence: Optional[dict | str] = None
+
 
 
 class VendorDocumentOut(BaseModel):
