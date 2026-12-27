@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import Any, Optional
 from pydantic import BaseModel, Field
 
 
@@ -68,7 +68,8 @@ class RuleFlag(BaseModel):
     rule_id: str
     severity: str
     message: str
-    evidence: Optional[FieldEvidence] = None
+    evidence: Optional[FieldEvidence | dict[str, Any]] = None
+    penalty: int = 0
 
 
 class ComplianceReport(BaseModel):

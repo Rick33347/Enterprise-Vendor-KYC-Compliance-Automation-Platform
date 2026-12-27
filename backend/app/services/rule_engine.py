@@ -1,8 +1,9 @@
+import hashlib
 import json
 import re
-from datetime import datetime
+from datetime import date
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 from app.schemas.extraction import (
     ComplianceReport,
@@ -10,6 +11,7 @@ from app.schemas.extraction import (
     FieldEvidence,
     RuleFlag,
 )
+from app.services.cross_doc_rules import normalize_doc_type
 from app.services.verification_service import screen_sanctions, verify_tax_registry
 
 POLICY_PATH = Path(__file__).resolve().parent.parent / "config" / "policy.json"
@@ -19,6 +21,38 @@ def load_policy() -> dict:
     """Load compliance rules dynamically from policy.json."""
     with open(POLICY_PATH, "r", encoding="utf-8") as f:
         return json.load(f)
+
+
+def compute_policy_hash(policy: dict) -> str:
+    """Deterministic SHA-256 hash of a policy dict for evaluation reproducibility."""
+    canonical = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def compute_verdict(
+    score: int,
+    rule_ids: Iterable[str],
+    policy: dict,
+) -> tuple[str, list[str]]:
+    """
+    Single shared verdict rule for both document-level and vendor-level checks.
+    Only corroborated knockout rules auto-reject; low non-knockout scores go to REVIEW_REQUIRED.
+    """
+    rule_id_set = set(rule_ids)
+    knockout_set = set(policy.get("knockout_rules", []))
+    review_set = set(policy.get("review_required_rules", []))
+
+    knockout_triggered = sorted(rule_id_set & knockout_set)
+    review_triggered = sorted(rule_id_set & review_set)
+
+    if knockout_triggered:
+        return "REJECTED", knockout_triggered
+
+    thresholds = policy["verdict_thresholds"]
+    if score >= thresholds["approved_min_score"]:
+        return ("REVIEW_REQUIRED" if review_triggered else "APPROVED"), []
+
+    return "REVIEW_REQUIRED", []
 
 
 def _parse_evidence(raw: Optional[dict]) -> Optional[FieldEvidence]:
@@ -34,11 +68,14 @@ def evaluate_compliance(
     extracted: DocumentExtraction,
     evidence: Optional[dict] = None,
     ocr_stats: Optional[dict] = None,
+    policy: Optional[dict] = None,
+    as_of: Optional[date] = None,
 ) -> ComplianceReport:
-    policy = load_policy()
-    rules = policy["rules"]
+    active_policy = policy if policy is not None else load_policy()
+    rules = active_policy["rules"]
+    effective_date = as_of or date.today()
 
-    score = policy.get("base_score", 100)
+    score = active_policy.get("base_score", 100)
     flags: list[RuleFlag] = []
 
     ev_map = evidence or {}
@@ -46,6 +83,9 @@ def evaluate_compliance(
     tax_ev = _parse_evidence(ev_map.get("tax_id"))
     doc_type_ev = _parse_evidence(ev_map.get("document_type"))
     dates_ev = ev_map.get("important_dates") or {}
+
+    canonical_doc_type = normalize_doc_type(extracted.document_type)
+    expiring_types = {t.upper() for t in active_policy.get("expiring_doc_types", [])}
 
     # ---------------------------------------------------------
     # LAYER 1: Document Hygiene & Triage
@@ -74,7 +114,8 @@ def evaluate_compliance(
             min_acceptable = float(ocr_rule.get("min_acceptable", 0.80))
 
             if worst_conf < critical_low:
-                score -= ocr_rule.get("high_penalty", 25)
+                p = int(ocr_rule.get("high_penalty", 25))
+                score -= p
                 flags.append(
                     RuleFlag(
                         rule_id="LOW_OCR_CONFIDENCE",
@@ -84,10 +125,12 @@ def evaluate_compliance(
                             f"the critical threshold of {critical_low * 100:.0f}%. Manual verification required."
                         ),
                         evidence=worst_ev,
+                        penalty=p,
                     )
                 )
             elif worst_conf < min_acceptable:
-                score -= ocr_rule.get("medium_penalty", 10)
+                p = int(ocr_rule.get("medium_penalty", 10))
+                score -= p
                 flags.append(
                     RuleFlag(
                         rule_id="MODERATE_OCR_CONFIDENCE",
@@ -97,15 +140,17 @@ def evaluate_compliance(
                             f"the policy target of {min_acceptable * 100:.0f}%."
                         ),
                         evidence=worst_ev,
+                        penalty=p,
                     )
                 )
 
-    # 1b. AI Extraction Confidence Rule
+    # 1b. AI Extraction Confidence Rule (kept until Step 4 test cleanup)
     conf_rule = rules.get("confidence", {})
     if conf_rule.get("enabled", True):
         conf = extracted.confidence_score
         if conf < conf_rule["critical_low"]:
-            score -= conf_rule["high_penalty"]
+            p = int(conf_rule["high_penalty"])
+            score -= p
             flags.append(
                 RuleFlag(
                     rule_id="LOW_AI_CONFIDENCE",
@@ -114,10 +159,12 @@ def evaluate_compliance(
                         f"AI extraction confidence ({conf}%) is below the critical "
                         f"threshold of {conf_rule['critical_low']}%. Manual verification required."
                     ),
+                    penalty=p,
                 )
             )
         elif conf < conf_rule["min_acceptable"]:
-            score -= conf_rule["medium_penalty"]
+            p = int(conf_rule["medium_penalty"])
+            score -= p
             flags.append(
                 RuleFlag(
                     rule_id="MODERATE_AI_CONFIDENCE",
@@ -126,6 +173,7 @@ def evaluate_compliance(
                         f"AI extraction confidence ({conf}%) is below the policy "
                         f"target of {conf_rule['min_acceptable']}%."
                     ),
+                    penalty=p,
                 )
             )
 
@@ -133,12 +181,14 @@ def evaluate_compliance(
     org_rule = rules.get("organization_presence", {})
     if org_rule.get("enabled", True):
         if not extracted.organization_name or not extracted.organization_name.strip():
-            score -= org_rule["penalty"]
+            p = int(org_rule["penalty"])
+            score -= p
             flags.append(
                 RuleFlag(
                     rule_id="MISSING_ORGANIZATION",
                     severity="HIGH",
                     message="No vendor or organization name could be identified in the document.",
+                    penalty=p,
                 )
             )
 
@@ -150,7 +200,8 @@ def evaluate_compliance(
         is_approved_type = any(allowed in doc_type for allowed in whitelist)
 
         if not is_approved_type:
-            score -= doc_rule["penalty"]
+            p = int(doc_rule["penalty"])
+            score -= p
             flags.append(
                 RuleFlag(
                     rule_id="UNAPPROVED_DOC_TYPE",
@@ -160,13 +211,14 @@ def evaluate_compliance(
                         f"approved KYC policy whitelist."
                     ),
                     evidence=doc_type_ev,
+                    penalty=p,
                 )
             )
 
-    # 4. Document Date Freshness Rule
+    # 4. Document Date Freshness Rule (only for expiring document types)
     date_rule = rules.get("date_freshness", {})
-    if date_rule.get("enabled", True):
-        current_year = datetime.now().year
+    if date_rule.get("enabled", True) and canonical_doc_type in expiring_types:
+        current_year = effective_date.year
         max_age = date_rule["max_age_years"]
         years_found: list[int] = []
         year_to_date: dict[int, str] = {}
@@ -179,18 +231,21 @@ def evaluate_compliance(
                 year_to_date.setdefault(year_int, str(date_str))
 
         if not years_found:
-            score -= date_rule["missing_date_penalty"]
+            p = int(date_rule["missing_date_penalty"])
+            score -= p
             flags.append(
                 RuleFlag(
                     rule_id="MISSING_DATES",
                     severity="LOW",
                     message="No verifiable dates were found to confirm document freshness.",
+                    penalty=p,
                 )
             )
         else:
             most_recent_year = max(years_found)
             if current_year - most_recent_year > max_age:
-                score -= date_rule["stale_penalty"]
+                p = int(date_rule["stale_penalty"])
+                score -= p
                 stale_date_key = year_to_date.get(most_recent_year, "")
                 flags.append(
                     RuleFlag(
@@ -201,11 +256,12 @@ def evaluate_compliance(
                             f"the maximum policy age of {max_age} years."
                         ),
                         evidence=_parse_evidence(dates_ev.get(stale_date_key)),
+                        penalty=p,
                     )
                 )
 
     # ---------------------------------------------------------
-    # LAYER 2: External Tax / Corporate Registry Verification
+    # LAYER 2: Tax / Corporate Registry Format Validation
     # ---------------------------------------------------------
     reg_rule = rules.get("tax_registry_verification", {})
     if reg_rule.get("enabled", True):
@@ -213,42 +269,50 @@ def evaluate_compliance(
         reg_status = reg_result["status"]
 
         if reg_status == "MISSING":
-            score -= reg_rule["missing_penalty"]
+            p = int(reg_rule["missing_penalty"])
+            score -= p
             flags.append(
                 RuleFlag(
                     rule_id="L2_MISSING_REGISTRY_ID",
                     severity="LOW",
                     message=reg_result["detail"],
+                    penalty=p,
                 )
             )
         elif reg_status == "CHECKSUM_FAIL":
-            score -= reg_rule.get("checksum_fail_penalty", 25)
+            p = int(reg_rule.get("checksum_fail_penalty", 25))
+            score -= p
             flags.append(
                 RuleFlag(
                     rule_id="L2_GSTIN_CHECKSUM_FAIL",
                     severity="HIGH",
                     message=reg_result["detail"],
                     evidence=tax_ev,
+                    penalty=p,
                 )
             )
         elif reg_status == "INVALID_FORMAT":
-            score -= reg_rule["invalid_format_penalty"]
+            p = int(reg_rule["invalid_format_penalty"])
+            score -= p
             flags.append(
                 RuleFlag(
                     rule_id="L2_INVALID_REGISTRY_ID",
                     severity="MEDIUM",
                     message=reg_result["detail"],
                     evidence=tax_ev,
+                    penalty=p,
                 )
             )
         elif reg_status == "CANCELLED":
-            score -= reg_rule["cancelled_penalty"]
+            p = int(reg_rule["cancelled_penalty"])
+            score -= p
             flags.append(
                 RuleFlag(
                     rule_id="L2_CANCELLED_REGISTRY_ID",
                     severity="HIGH",
                     message=reg_result["detail"],
                     evidence=tax_ev,
+                    penalty=p,
                 )
             )
 
@@ -259,7 +323,8 @@ def evaluate_compliance(
     if sanctions_rule.get("enabled", True):
         screen_result = screen_sanctions(extracted.organization_name)
         if screen_result["hit"]:
-            score -= sanctions_rule["hit_penalty"]
+            p = int(sanctions_rule["hit_penalty"])
+            score -= p
             flags.append(
                 RuleFlag(
                     rule_id="L3_SANCTIONS_MATCH",
@@ -269,29 +334,16 @@ def evaluate_compliance(
                         f"sanctions/defaulter watchlist entry ('{screen_result['matched_term']}')."
                     ),
                     evidence=org_ev,
+                    penalty=p,
                 )
             )
 
-    # Clamp score between 0 and 100
     score = max(0, min(100, score))
-
-    # Knockout (hard-stop) & forced-review rules override score
-    knockout_set = set(policy.get("knockout_rules", []))
-    review_set = set(policy.get("review_required_rules", []))
-
-    knockout_triggered = [f.rule_id for f in flags if f.rule_id in knockout_set]
-    review_triggered = [f.rule_id for f in flags if f.rule_id in review_set]
-
-    if knockout_triggered:
-        status = "REJECTED"
-    else:
-        thresholds = policy["verdict_thresholds"]
-        if score >= thresholds["approved_min_score"]:
-            status = "REVIEW_REQUIRED" if review_triggered else "APPROVED"
-        elif score >= thresholds["review_min_score"]:
-            status = "REVIEW_REQUIRED"
-        else:
-            status = "REJECTED"
+    status, knockout_triggered = compute_verdict(
+        score,
+        (f.rule_id for f in flags),
+        active_policy,
+    )
 
     return ComplianceReport(
         status=status,

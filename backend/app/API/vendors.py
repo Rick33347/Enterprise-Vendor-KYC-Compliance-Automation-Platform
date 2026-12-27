@@ -1,8 +1,8 @@
+import logging
 import os
 import re
 import shutil
 import uuid
-from pathlib import Path
 from typing import Optional
 
 import filetype
@@ -23,47 +23,23 @@ from app.schemas.vendor import (
     VendorSummaryOut,
 )
 from app.services.AI_extractor import extract_structured_data
-from app.services.cross_doc_rules import evaluate_cross_document_rules, normalize_doc_type
+from app.services.cross_doc_rules import normalize_doc_type
 from app.services.document_parser import DocumentParseError, parse_document
 from app.services.evidence_service import build_field_evidence
 from app.services.rule_engine import evaluate_compliance, load_policy
+from app.services.vendor_evaluator import (
+    apply_canonical_label,
+    ensure_evaluation_columns,
+    evaluate_vendor_case,
+)
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/vendors", tags=["Vendors"])
 
 ALLOWED_EXTENSIONS = (".pdf", ".jpg", ".jpeg", ".png")
 ALLOWED_MIMES = {"application/pdf", "image/jpeg", "image/png"}
 MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 _HEX_UUID_RE = re.compile(r"^[0-9a-f]{32}$")
-
-# Values aligned with approved_document_types.whitelist in backend/app/config/policy.json
-CANONICAL_TO_POLICY_LABEL = {
-    "GST": "GST Certificate",
-    "PAN": "PAN Card",
-    "INCORPORATION": "Incorporation Certificate",
-    "TRADE_LICENSE": "Trade License",
-    "CANCELLED_CHEQUE": "Cancelled Cheque",
-    "INVOICE": "Invoice",
-    "CONTRACT": "Contract",
-}
-
-
-def _apply_canonical_label(
-    extracted: DocumentExtraction,
-    canonical_type: str,
-) -> DocumentExtraction:
-    """
-    Use the manually assigned canonical label for rule evaluation only when the LLM
-    returned an unmapped generic type (such as 'Tax Form'), leaving the stored raw
-    extracted_json unchanged for audit integrity.
-    """
-    if (
-        canonical_type in CANONICAL_TO_POLICY_LABEL
-        and normalize_doc_type(extracted.document_type) == "OTHER"
-    ):
-        return extracted.model_copy(
-            update={"document_type": CANONICAL_TO_POLICY_LABEL[canonical_type]}
-        )
-    return extracted
 
 
 def _get_vendor_or_404(vendor_id: int, db: Session) -> Vendor:
@@ -119,6 +95,7 @@ def _to_summary(vendor: Vendor) -> VendorSummaryOut:
 
 @router.post("", response_model=VendorSummaryOut, status_code=201)
 def create_vendor(payload: VendorCreate, db: Session = Depends(get_db)):
+    ensure_evaluation_columns(db)
     vendor = Vendor(
         legal_name=payload.legal_name.strip(),
         entity_type=payload.entity_type,
@@ -133,12 +110,14 @@ def create_vendor(payload: VendorCreate, db: Session = Depends(get_db)):
 
 @router.get("", response_model=list[VendorSummaryOut])
 def list_vendors(db: Session = Depends(get_db)):
+    ensure_evaluation_columns(db)
     vendors = db.query(Vendor).order_by(Vendor.updated_at.desc(), Vendor.id.desc()).all()
     return [_to_summary(v) for v in vendors]
 
 
 @router.get("/{vendor_id}", response_model=VendorDetailOut)
 def get_vendor(vendor_id: int, db: Session = Depends(get_db)):
+    ensure_evaluation_columns(db)
     vendor = _get_vendor_or_404(vendor_id, db)
     policy = load_policy()
     docs_sorted = sorted(vendor.documents, key=lambda d: (d.created_at, d.id), reverse=True)
@@ -230,15 +209,15 @@ def get_document_page_image(
 
 
 @router.post("/{vendor_id}/documents", response_model=VendorDocumentUploadOut, status_code=201)
-async def upload_vendor_document(
+def upload_vendor_document(
     vendor_id: int,
     file: UploadFile = File(...),
     doc_type: Optional[str] = Form(default=None),
     db: Session = Depends(get_db),
 ):
     """
-    Renders page PNGs, extracts OCR spans + bounding boxes, grounds LLM fields
-    back to source spans, and runs preview validation. Does not save a verdict.
+    Runs synchronously in FastAPI's thread pool so blocking OCR/LLM calls do not
+    stall the event loop. Does not compute or save a vendor-level verdict.
     """
     vendor = _get_vendor_or_404(vendor_id, db)
 
@@ -248,7 +227,7 @@ async def upload_vendor_document(
             detail="Only PDF, JPG, JPEG, and PNG files are supported.",
         )
 
-    contents = await file.read()
+    contents = file.file.read(MAX_FILE_SIZE_BYTES + 1)
     if not contents:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
 
@@ -295,7 +274,7 @@ async def upload_vendor_document(
         else:
             canonical_type = normalize_doc_type(extracted.document_type)
 
-        eval_extracted = _apply_canonical_label(extracted, canonical_type)
+        eval_extracted = apply_canonical_label(extracted, canonical_type)
         preview_report = evaluate_compliance(
             eval_extracted,
             evidence=evidence_map,
@@ -333,8 +312,12 @@ async def upload_vendor_document(
         raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Document processing error: {str(e)}")
+    except Exception:
+        logger.exception("Document processing failed for vendor %s", vendor_id)
+        raise HTTPException(
+            status_code=500,
+            detail="Document processing error. Check server logs for details.",
+        )
     finally:
         if not saved_successfully:
             if save_path.exists():
@@ -350,10 +333,10 @@ def evaluate_vendor(
     db: Session = Depends(get_db),
 ):
     """
-    Evaluates all uploaded documents for a vendor plus cross-document consistency rules.
-    Persists a VendorEvaluation and normalized Flag rows (including bounding-box evidence),
-    and updates vendor.status.
+    Delegates evaluation to evaluate_vendor_case(), persists the reproducible policy
+    hash/snapshot and normalized Flag rows, and updates vendor.status.
     """
+    ensure_evaluation_columns(db)
     vendor = _get_vendor_or_404(vendor_id, db)
     if not vendor.documents:
         raise HTTPException(
@@ -361,124 +344,47 @@ def evaluate_vendor(
             detail="Cannot evaluate a vendor with no uploaded documents.",
         )
 
-    policy = load_policy()
-    base_score = policy.get("base_score", 100)
-    policy_version = str(policy.get("policy_version", "unknown"))
-    checksum_fail_penalty = (
-        policy.get("rules", {})
-        .get("tax_registry_verification", {})
-        .get("checksum_fail_penalty", 25)
-    )
-
     doc_payloads = [
         {"id": doc.id, "doc_type": doc.doc_type, "extracted": doc.extracted_json}
         for doc in vendor.documents
     ]
-
-    # Run cross-document rules first so Tier 1 GSTIN auto-repairs can reconcile L2 checksum flags
-    cross_flags, cross_penalty = evaluate_cross_document_rules(
+    result = evaluate_vendor_case(
         vendor_legal_name=vendor.legal_name,
         vendor_entity_type=vendor.entity_type,
         documents=doc_payloads,
-        policy=policy,
     )
-    auto_repair_messages = [
-        f.message for f in cross_flags if f.rule_id == "L2_GSTIN_AUTOCORRECTED"
-    ]
-
-    total_penalty = cross_penalty
-    # (document_id, rule_id, severity, message, evidence_dict)
-    collected_flags: list[tuple[Optional[int], str, str, str, Optional[dict]]] = []
-
-    for doc in vendor.documents:
-        raw_json = doc.extracted_json or {}
-        evidence_map = raw_json.get("_evidence")
-        ocr_stats = raw_json.get("_ocr_stats")
-        clean_fields = {k: v for k, v in raw_json.items() if not k.startswith("_")}
-
-        extracted = DocumentExtraction(**clean_fields)
-        eval_extracted = _apply_canonical_label(extracted, doc.doc_type)
-        doc_report = evaluate_compliance(
-            eval_extracted,
-            evidence=evidence_map,
-            ocr_stats=ocr_stats,
-        )
-        doc_penalty = max(0, base_score - doc_report.compliance_score)
-
-        cleaned_tax_id = (extracted.tax_id or "").strip().upper().replace(" ", "")
-        gstin_was_repaired = bool(
-            cleaned_tax_id
-            and any(f"GSTIN '{cleaned_tax_id}'" in msg for msg in auto_repair_messages)
-        )
-
-        for flag in doc_report.flags:
-            if flag.rule_id == "L2_GSTIN_CHECKSUM_FAIL" and gstin_was_repaired:
-                doc_penalty = max(0, doc_penalty - checksum_fail_penalty)
-                continue
-            collected_flags.append(
-                (
-                    doc.id,
-                    flag.rule_id,
-                    flag.severity,
-                    flag.message,
-                    flag.evidence.model_dump() if flag.evidence else None,
-                )
-            )
-
-        total_penalty += doc_penalty
-
-    for flag in cross_flags:
-        collected_flags.append((None, flag.rule_id, flag.severity, flag.message, None))
-
-    score = max(0, min(100, base_score - total_penalty))
-
-    knockout_set = set(policy.get("knockout_rules", []))
-    review_set = set(policy.get("review_required_rules", []))
-
-    knockout_triggered = sorted(
-        {rule_id for _, rule_id, _, _, _ in collected_flags if rule_id in knockout_set}
-    )
-    review_triggered = sorted(
-        {rule_id for _, rule_id, _, _, _ in collected_flags if rule_id in review_set}
-    )
-
-    thresholds = policy["verdict_thresholds"]
-    if knockout_triggered:
-        verdict = "REJECTED"
-    elif score >= thresholds["approved_min_score"]:
-        verdict = "REVIEW_REQUIRED" if review_triggered else "APPROVED"
-    elif score >= thresholds["review_min_score"]:
-        verdict = "REVIEW_REQUIRED"
-    else:
-        verdict = "REJECTED"
 
     status_map = {
         "APPROVED": "APPROVED",
         "REVIEW_REQUIRED": "IN_REVIEW",
         "REJECTED": "REJECTED",
     }
-    vendor.status = status_map[verdict]
+    vendor.status = status_map[result.verdict]
 
     evaluation = VendorEvaluation(
         vendor_id=vendor.id,
-        score=score,
-        verdict=verdict,
-        knockout_triggered=knockout_triggered,
-        policy_version=policy_version,
+        score=result.score,
+        verdict=result.verdict,
+        knockout_triggered=result.knockout_triggered,
+        policy_version=result.policy_version,
+        policy_hash=result.policy_hash,
+        policy_snapshot=result.policy_snapshot,
+        evaluated_as_of=result.evaluated_as_of,
+        canonical_tax_ids=result.canonical_tax_ids or None,
         evaluated_by=evaluated_by,
     )
     db.add(evaluation)
     db.flush()
 
-    for document_id, rule_id, severity, message, evidence in collected_flags:
+    for flag in result.flags:
         db.add(
             Flag(
                 evaluation_id=evaluation.id,
-                document_id=document_id,
-                rule_id=rule_id,
-                severity=severity,
-                message=message,
-                evidence=evidence,
+                document_id=flag.document_id,
+                rule_id=flag.rule_id,
+                severity=flag.severity,
+                message=flag.message,
+                evidence=flag.evidence,
             )
         )
 

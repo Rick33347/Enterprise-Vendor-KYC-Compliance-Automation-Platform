@@ -69,21 +69,18 @@ def test_each_evaluation_records_the_policy_version(client, db):
 
 
 # ---------------------------------------------------------------- known bugs
-@known_bug("F1: GST/incorporation certificates never expire but old dates are penalised per document")
 def test_s1_legit_vendor_with_old_registration_dates_is_approved(client, db):
     docs = [h.gst(dates=[h.OLD]), h.pan(dates=[]), h.incorporation(dates=[h.OLD])]
     verdict, _, _, _ = h.evaluate(client, h.seed_vendor(db, docs))
     assert verdict == "APPROVED"
 
 
-@known_bug("F2: a one-letter OCR misread of the PAN triggers an automatic rejection")
 def test_s2_pan_ocr_misread_goes_to_human_review_not_rejection(client, db):
     docs = [h.gst(), h.pan(tax_id="AABCU9603K"), h.incorporation()]
     verdict, _, _, _ = h.evaluate(client, h.seed_vendor(db, docs))
     assert verdict == "REVIEW_REQUIRED"
 
 
-@known_bug("F2: invoice buyer GSTIN (different PAN) is treated as the vendor's identity")
 def test_s3_invoice_with_buyer_gstin_does_not_reject_vendor(client, db):
     buyer = h.make_gstin("29AABCT1332L1Z")
     docs = [h.gst(), h.pan(), h.incorporation(), h.invoice(tax_id=buyer)]
@@ -91,13 +88,11 @@ def test_s3_invoice_with_buyer_gstin_does_not_reject_vendor(client, db):
     assert verdict != "REJECTED"
 
 
-@known_bug("F5: missing required document still reaches APPROVED at 85")
 def test_s4_missing_incorporation_certificate_needs_review(client, db):
     verdict, _, flags, _ = h.evaluate(client, h.seed_vendor(db, [h.gst(), h.pan()]))
     assert "X_MISSING_REQUIRED_DOC" in flags and verdict == "REVIEW_REQUIRED"
 
 
-@known_bug("F2: checksum failure with nothing to corroborate it is auto-rejected by score")
 def test_s5_checksum_failure_alone_goes_to_review(client, db):
     verdict, _, flags, _ = h.evaluate(client, h.seed_vendor(db, [h.gst(tax_id="27AABCU9603RIZN")]))
     assert "L2_GSTIN_CHECKSUM_FAIL" in flags and verdict == "REVIEW_REQUIRED"

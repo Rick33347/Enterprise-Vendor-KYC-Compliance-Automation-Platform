@@ -126,7 +126,7 @@ def verify_tax_registry(tax_id: str | None, document_type: str | None = None) ->
         return {
             "status": "CANCELLED",
             "id_type": None,
-            "detail": f"Registry ID '{cleaned}' is flagged as CANCELLED/INACTIVE in the registry.",
+            "detail": f"Registry ID '{cleaned}' is flagged as CANCELLED/INACTIVE in the local mock registry.",
         }
 
     if GSTIN_REGEX.match(cleaned):
@@ -143,27 +143,37 @@ def verify_tax_registry(tax_id: str | None, document_type: str | None = None) ->
                 "repair_candidates": candidates,
                 "detail": (
                     f"GSTIN '{cleaned}' failed mod-36 checksum validation "
-                    f"(likely OCR misread or forged).{hint}"
+                    f"(likely OCR misread or invalid ID). Request a clearer re-upload "
+                    f"or manual review.{hint}"
                 ),
             }
         return {
             "status": "VERIFIED",
             "id_type": "GSTIN",
-            "detail": f"GSTIN '{cleaned}' passed format + checksum validation and is ACTIVE.",
+            "detail": (
+                f"GSTIN '{cleaned}' passed format + checksum validation "
+                "(registry status NOT CHECKED)."
+            ),
         }
 
     if PAN_REGEX.match(cleaned):
         return {
             "status": "VERIFIED",
             "id_type": "PAN",
-            "detail": f"PAN '{cleaned}' ({entity_type_from_pan(cleaned) or 'UNKNOWN'}) passed validation.",
+            "detail": (
+                f"PAN '{cleaned}' ({entity_type_from_pan(cleaned) or 'UNKNOWN'}) "
+                "passed format validation (registry status NOT CHECKED)."
+            ),
         }
 
     if CIN_REGEX.match(cleaned):
         return {
             "status": "VERIFIED",
             "id_type": "CIN",
-            "detail": f"CIN '{cleaned}' passed MCA format validation and is ACTIVE.",
+            "detail": (
+                f"CIN '{cleaned}' passed MCA format validation "
+                "(registry status NOT CHECKED)."
+            ),
         }
 
     return {
@@ -171,6 +181,7 @@ def verify_tax_registry(tax_id: str | None, document_type: str | None = None) ->
         "id_type": None,
         "detail": f"Extracted ID '{cleaned}' does not match a valid GSTIN, PAN, or CIN format.",
     }
+
 
 
 def screen_sanctions(organization_name: str | None) -> dict:

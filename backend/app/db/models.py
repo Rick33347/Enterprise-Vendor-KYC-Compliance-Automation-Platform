@@ -66,11 +66,16 @@ class VendorEvaluation(Base):
     verdict = Column(String, nullable=False)  # APPROVED, REVIEW_REQUIRED, REJECTED
     knockout_triggered = Column(JSON, default=list)
     policy_version = Column(String, nullable=False)
+    policy_hash = Column(String(64), nullable=True)
+    policy_snapshot = Column(JSON, nullable=True)
+    evaluated_as_of = Column(String(10), nullable=True)
+    canonical_tax_ids = Column(JSON, nullable=True)
     evaluated_by = Column(String, default="system")
     created_at = Column(DateTime, default=lambda: datetime.now(timezone.utc))
 
     vendor = relationship("Vendor", back_populates="evaluations")
     flags = relationship("Flag", back_populates="evaluation", cascade="all, delete-orphan")
+
 
 
 class Flag(Base):

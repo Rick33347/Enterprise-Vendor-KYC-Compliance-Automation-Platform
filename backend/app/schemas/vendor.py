@@ -60,9 +60,13 @@ class VendorEvaluationOut(BaseModel):
     verdict: str
     knockout_triggered: list[str] = Field(default_factory=list)
     policy_version: str
+    policy_hash: Optional[str] = None
+    evaluated_as_of: Optional[str] = None
+    canonical_tax_ids: Optional[dict[str, str]] = None
     evaluated_by: str
     created_at: datetime
     flags: list[FlagOut] = Field(default_factory=list)
+
 
 
 class VendorChecklistOut(BaseModel):
