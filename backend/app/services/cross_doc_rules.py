@@ -7,38 +7,19 @@ from rapidfuzz import fuzz
 from app.schemas.extraction import RuleFlag
 from app.services.verification_service import (
     GSTIN_REGEX,
+    LEGAL_SUFFIXES,
     PAN_REGEX,
+    SUFFIXES,
     entity_type_from_pan,
     find_gstin_repair_candidates,
     gstin_checksum_valid,
+    norm_name,
     pan_from_gstin,
 )
 
-SUFFIXES = {
-    "PVT": "PRIVATE",
-    "LTD": "LIMITED",
-    "CO": "COMPANY",
-    "&": "AND",
-    "M/S": "",
-}
-
-LEGAL_SUFFIXES = {
-    "PRIVATE",
-    "LIMITED",
-    "LLP",
-    "COMPANY",
-    "OPC",
-    "INC",
-    "INCORPORATED",
-    "CORP",
-    "CORPORATION",
-    "LLC",
-    "PLC",
-}
-
-# Invoices carry both supplier and buyer identifiers and are excluded from vendor identity matching.
-# CANCELLED_CHEQUE handling is scheduled for Step 4 alongside s7.
-NON_IDENTITY_DOC_TYPES = {"INVOICE"}
+# Invoices carry buyer+supplier IDs and cancelled cheques prominently show the bank name,
+# so both are excluded from vendor-identity and name matching.
+NON_IDENTITY_DOC_TYPES = {"INVOICE", "CANCELLED_CHEQUE"}
 
 
 @dataclass
@@ -49,29 +30,31 @@ class CrossDocResult:
 
 
 def normalize_doc_type(raw_doc_type: str | None) -> str:
-    """Map free-text LLM document types into canonical checklist categories."""
+    """Map free-text LLM document types into canonical categories with strict precedence."""
     d = (raw_doc_type or "").strip().lower()
+    if "invoice" in d:
+        return "INVOICE"
+    if any(k in d for k in ("cheque", "check")):
+        return "CANCELLED_CHEQUE"
+    if "bank statement" in d:
+        return "BANK_STATEMENT"
+    if any(k in d for k in ("udyam", "msme")):
+        return "UDYAM"
+    if "partnership deed" in d:
+        return "PARTNERSHIP_DEED"
+    if "shop and establishment" in d or "shop & establishment" in d:
+        return "SHOP_ESTABLISHMENT"
     if any(k in d for k in ("gst", "goods and services tax")):
         return "GST"
     if re.search(r"\bpan\b", d) or "permanent account number" in d:
         return "PAN"
     if any(k in d for k in ("incorporation", "cin", "coi")):
         return "INCORPORATION"
-    if any(k in d for k in ("cheque", "check")):
-        return "CANCELLED_CHEQUE"
     if any(k in d for k in ("trade", "license", "licence")):
         return "TRADE_LICENSE"
-    if "invoice" in d:
-        return "INVOICE"
     if "contract" in d:
         return "CONTRACT"
     return "OTHER"
-
-
-def norm_name(name: str) -> str:
-    tokens = re.sub(r"[^A-Z0-9& ]", " ", (name or "").upper()).split()
-    cleaned = [SUFFIXES.get(t, t) for t in tokens]
-    return " ".join(t for t in cleaned if t)
 
 
 def _core_name(name: str) -> str:
@@ -86,6 +69,16 @@ def _compact_name(name: str) -> str:
     s = re.sub(r"(PVTLTD|PRIVATELTD|PVTLIMITED|PRIVATELIMITED)$", "", s)
     s = re.sub(r"(LLP|LTD|LIMITED|OPC|INC|CORP|CORPORATION|LLC|PLC|COMPANY)$", "", s)
     return s or re.sub(r"[^A-Z0-9]", "", norm_name(name))
+
+
+def _constitution_family(name: str) -> Optional[str]:
+    """Detect explicit LLP vs corporate constitution to catch 'Pvt Ltd' vs 'LLP' conflicts."""
+    tokens = set(norm_name(name).split())
+    if "LLP" in tokens:
+        return "LLP"
+    if tokens & {"PRIVATE", "LIMITED", "OPC"}:
+        return "COMPANY"
+    return None
 
 
 def names_match(a: str, b: str, threshold: int = 88) -> tuple[bool, int]:
@@ -158,7 +151,7 @@ def evaluate_cross_document_case(
             )
         )
 
-    # Collect extracted identifiers & names across identity documents (skipping INVOICE)
+    # Collect extracted identifiers & names across identity documents
     pan_entries: list[tuple[Optional[int], str, Optional[dict]]] = []
     gst_entries: list[tuple[Optional[int], str, Optional[dict]]] = []
     doc_names: list[tuple[Optional[int], str, str]] = []
@@ -279,7 +272,7 @@ def evaluate_cross_document_case(
                         )
                     )
 
-    # 3. Entity Type Consistency (X_ENTITY_MISMATCH)
+    # 3. Entity Type Consistency (PAN 4th char + explicit LLP vs Company legal-form check)
     if primary_pan:
         pan_entity = entity_type_from_pan(primary_pan)
         if pan_entity and pan_entity != vendor_entity_type.upper():
@@ -293,22 +286,49 @@ def evaluate_cross_document_case(
                         f"PAN '{primary_pan}' indicates entity type '{pan_entity}', "
                         f"which conflicts with declared vendor type '{vendor_entity_type}'."
                     ),
-                    evidence={"pan_document_id": primary_pan_id, "pan": primary_pan, "pan_evidence": primary_pan_ev},
+                    evidence={
+                        "pan_document_id": primary_pan_id,
+                        "pan": primary_pan,
+                        "pan_evidence": primary_pan_ev,
+                    },
                     penalty=p,
                 )
             )
 
-    # 4. Cross-Document Name Consistency (X_NAME_MISMATCH + F4 X_IDENTITY_SWAP_SUSPECTED)
+    vendor_form = _constitution_family(vendor_legal_name)
     mismatched_docs: list[str] = []
+    constitution_conflicts: list[str] = []
     matched_vendor_count = 0
 
     for _, doc_type, extracted_name in doc_names:
         matched, score = names_match(vendor_legal_name, extracted_name, threshold=threshold)
         if matched:
             matched_vendor_count += 1
+            doc_form = _constitution_family(extracted_name)
+            if vendor_form and doc_form and vendor_form != doc_form:
+                constitution_conflicts.append(
+                    f"{doc_type}: '{extracted_name}' ({doc_form} vs declared {vendor_form})"
+                )
         else:
             mismatched_docs.append(f"{doc_type}: '{extracted_name}' ({score}% match)")
 
+    if constitution_conflicts:
+        unique_conflicts = list(dict.fromkeys(constitution_conflicts))
+        p = int(x_rules.get("entity_mismatch_penalty", 20))
+        penalty += p
+        flags.append(
+            RuleFlag(
+                rule_id="X_ENTITY_MISMATCH",
+                severity="MEDIUM",
+                message=(
+                    f"Legal constitution mismatch against declared vendor '{vendor_legal_name}': "
+                    f"{'; '.join(unique_conflicts)}."
+                ),
+                penalty=p,
+            )
+        )
+
+    # 4. Cross-Document Name Consistency (X_NAME_MISMATCH + X_IDENTITY_SWAP_SUSPECTED)
     if mismatched_docs:
         unique_mismatches = list(dict.fromkeys(mismatched_docs))
         p = int(x_rules.get("name_mismatch_penalty", 25))
@@ -325,7 +345,6 @@ def evaluate_cross_document_case(
             )
         )
 
-    # Escalate if 0 of N (>=2) identity documents match the declared vendor yet agree with each other
     if len(doc_names) >= 2 and matched_vendor_count == 0:
         first_name = doc_names[0][2]
         docs_agree = all(

@@ -331,7 +331,8 @@ def evaluate_compliance(
                     severity="HIGH",
                     message=(
                         f"Organization '{extracted.organization_name}' matched a "
-                        f"sanctions/defaulter watchlist entry ('{screen_result['matched_term']}')."
+                        f"sanctions/defaulter watchlist entry ('{screen_result['matched_term']}', "
+                        f"{screen_result['match_score']}% {screen_result['match_method']} match)."
                     ),
                     evidence=org_ev,
                     penalty=p,

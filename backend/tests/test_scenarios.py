@@ -98,19 +98,16 @@ def test_s5_checksum_failure_alone_goes_to_review(client, db):
     assert "L2_GSTIN_CHECKSUM_FAIL" in flags and verdict == "REVIEW_REQUIRED"
 
 
-@known_bug("F8: cancelled cheque names the bank, which is compared to the vendor name")
 def test_s7_cheque_showing_bank_name_does_not_cause_name_mismatch(client, db):
     docs = [h.gst(), h.pan(), h.incorporation(), h.cheque(org="HDFC Bank Ltd")]
     verdict, _, flags, _ = h.evaluate(client, h.seed_vendor(db, docs))
     assert "X_NAME_MISMATCH" not in flags and verdict == "APPROVED"
 
 
-@known_bug("F3: any type containing 'GST' (e.g. GST Tax Invoice) is counted as the GST certificate")
 def test_s8_gst_tax_invoice_is_classified_as_invoice():
     assert normalize_doc_type("GST Tax Invoice") == "INVOICE"
 
 
-@known_bug("F3: Udyam certificate is not a whitelisted type and is penalised")
 def test_s9_udyam_certificate_is_an_accepted_document_type():
     doc = DocumentExtraction(
         organization_name=h.VENDOR,
@@ -123,7 +120,6 @@ def test_s9_udyam_certificate_is_an_accepted_document_type():
     assert "UNAPPROVED_DOC_TYPE" not in flags
 
 
-@known_bug("F7: sanctions screening is substring-only on one spelling")
 @pytest.mark.parametrize("name", ["Offshore Holdings Limited", "Shell Corp Pvt Ltd"])
 def test_s10_sanctioned_name_variants_are_matched(name):
     assert screen_sanctions(name)["hit"] is True

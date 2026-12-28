@@ -1,4 +1,5 @@
 import re
+from rapidfuzz import fuzz
 
 CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
@@ -6,7 +7,41 @@ GSTIN_REGEX = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]
 PAN_REGEX = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]{1}$")
 CIN_REGEX = re.compile(r"^[LU][0-9]{5}[A-Z]{2}[0-9]{4}[A-Z]{3}[0-9]{6}$")
 
-# Common single-character OCR misreads (used for Tier 1 repair in Phase 1)
+SUFFIXES = {
+    "PVT": "PRIVATE",
+    "LTD": "LIMITED",
+    "CO": "COMPANY",
+    "&": "AND",
+}
+
+LEGAL_SUFFIXES = {
+    "PRIVATE",
+    "LIMITED",
+    "LLP",
+    "COMPANY",
+    "OPC",
+    "INC",
+    "INCORPORATED",
+    "CORP",
+    "CORPORATION",
+    "LLC",
+    "PLC",
+}
+
+# Preserve CORP/CORPORATION in sanctions normalization so "Shell Corp" compacts to "SHELLCORP".
+_SANCTIONS_STRIP_SUFFIXES = {
+    "PRIVATE",
+    "LIMITED",
+    "LLP",
+    "COMPANY",
+    "OPC",
+    "INC",
+    "INCORPORATED",
+    "LLC",
+    "PLC",
+}
+
+# Common single-character OCR misreads (used for Tier 1 repair)
 OCR_CONFUSION_MAP = {
     "0": ("O", "D", "Q"),
     "O": ("0", "D", "Q"),
@@ -59,6 +94,20 @@ SANCTIONS_WATCHLIST = [
 ]
 
 
+def norm_name(name: str) -> str:
+    """Normalize organization names, stripping leading/standalone M/S before punctuation removal."""
+    raw = (name or "").upper()
+    raw = re.sub(r"\bM\s*/\s*S\.?(?=\s|$)", " ", raw)
+    tokens = re.sub(r"[^A-Z0-9& ]", " ", raw).split()
+    cleaned = [SUFFIXES.get(t, t) for t in tokens]
+    return " ".join(t for t in cleaned if t)
+
+
+def _sanctions_core(name: str) -> str:
+    tokens = [t for t in norm_name(name).split() if t not in _SANCTIONS_STRIP_SUFFIXES]
+    return " ".join(tokens) if tokens else norm_name(name)
+
+
 def gstin_checksum_valid(gstin: str) -> bool:
     """Validate the 15th mod-36 check character of an Indian GSTIN."""
     if not GSTIN_REGEX.match(gstin):
@@ -74,7 +123,6 @@ def find_gstin_repair_candidates(gstin: str) -> list[str]:
     """
     Tests single-character swaps from OCR_CONFUSION_MAP.
     Returns all unique 15-char candidates that pass both regex and mod-36 checksum.
-    (Phase 1 will auto-apply if len == 1 and embedded PAN matches the vendor's PAN.)
     """
     cleaned = (gstin or "").strip().upper().replace(" ", "")
     if len(cleaned) != 15:
@@ -183,14 +231,48 @@ def verify_tax_registry(tax_id: str | None, document_type: str | None = None) ->
     }
 
 
-
-def screen_sanctions(organization_name: str | None) -> dict:
+def screen_sanctions(organization_name: str | None, threshold: int = 88) -> dict:
+    """Normalized + fuzzy watchlist screening with whole-word phrase matching."""
     if not organization_name or not organization_name.strip():
-        return {"hit": False, "matched_term": None}
+        return {"hit": False, "matched_term": None, "match_score": 0, "match_method": None}
 
-    normalized = organization_name.strip().lower()
+    name_core = _sanctions_core(organization_name)
+    name_compact = re.sub(r"[^A-Z0-9]", "", name_core)
+    if not name_core:
+        return {"hit": False, "matched_term": None, "match_score": 0, "match_method": None}
+
+    best_match: dict | None = None
     for entry in SANCTIONS_WATCHLIST:
-        if entry in normalized:
-            return {"hit": True, "matched_term": entry}
+        entry_core = _sanctions_core(entry)
+        entry_compact = re.sub(r"[^A-Z0-9]", "", entry_core)
+        if not entry_core:
+            continue
 
-    return {"hit": False, "matched_term": None}
+        # Whole-word phrase match for multi-word entries (e.g. "wilful defaulter")
+        if len(entry_core.split()) >= 2 and re.search(
+            rf"\b{re.escape(entry_core)}\b", name_core
+        ):
+            return {
+                "hit": True,
+                "matched_term": entry,
+                "match_score": 100,
+                "match_method": "phrase",
+            }
+
+        sort_score = int(fuzz.token_sort_ratio(name_core, entry_core))
+        compact_score = int(fuzz.ratio(name_compact, entry_compact))
+        score = max(sort_score, compact_score)
+        method = "compact_fuzzy" if compact_score >= sort_score else "token_fuzzy"
+
+        if score >= threshold and (best_match is None or score > best_match["match_score"]):
+            best_match = {
+                "hit": True,
+                "matched_term": entry,
+                "match_score": score,
+                "match_method": method,
+            }
+
+    if best_match is not None:
+        return best_match
+
+    return {"hit": False, "matched_term": None, "match_score": 0, "match_method": None}

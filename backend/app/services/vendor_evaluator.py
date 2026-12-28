@@ -23,7 +23,12 @@ CANONICAL_TO_POLICY_LABEL = {
     "CANCELLED_CHEQUE": "Cancelled Cheque",
     "INVOICE": "Invoice",
     "CONTRACT": "Contract",
+    "UDYAM": "Udyam Registration Certificate",
+    "PARTNERSHIP_DEED": "Partnership Deed",
+    "BANK_STATEMENT": "Bank Statement",
+    "SHOP_ESTABLISHMENT": "Shop and Establishment Certificate",
 }
+
 
 
 def apply_canonical_label(

@@ -1,5 +1,5 @@
 {
-  "policy_version": "1.3.0",
+  "policy_version": "1.4.0",
   "base_score": 100,
   "verdict_thresholds": {
     "approved_min_score": 80,
@@ -72,10 +72,18 @@
         "incorporation certificate",
         "certificate of incorporation",
         "tax certificate",
-        "cancelled cheque"
+        "cancelled cheque",
+        "udyam",
+        "udyam registration certificate",
+        "msme certificate",
+        "partnership deed",
+        "bank statement",
+        "shop and establishment",
+        "shop & establishment"
       ],
       "penalty": 35
     },
+
     "date_freshness": {
       "enabled": true,
       "max_age_years": 2,
