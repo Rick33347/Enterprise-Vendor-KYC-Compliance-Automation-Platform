@@ -4,7 +4,11 @@ from typing import Optional
 
 from rapidfuzz import fuzz
 
-from app.schemas.extraction import RuleFlag
+from app.schemas.extraction import (
+    RuleFlag,
+    resolve_organization_name,
+    resolve_primary_tax_id,
+)
 from app.services.verification_service import (
     GSTIN_REGEX,
     LEGAL_SUFFIXES,
@@ -30,7 +34,7 @@ class CrossDocResult:
 
 
 def normalize_doc_type(raw_doc_type: str | None) -> str:
-    """Map free-text LLM document types into canonical categories with strict precedence."""
+    """Map free-text or enum document types into canonical categories with strict precedence."""
     d = (raw_doc_type or "").strip().lower()
     if "invoice" in d:
         return "INVOICE"
@@ -55,6 +59,19 @@ def normalize_doc_type(raw_doc_type: str | None) -> str:
     if "contract" in d:
         return "CONTRACT"
     return "OTHER"
+
+
+def doc_satisfies_checklist(doc: dict) -> bool:
+    """Require format-valid GSTIN/PAN before GST or PAN documents satisfy checklist credit."""
+    doc_type = doc.get("doc_type")
+    ext = doc.get("extracted") or {}
+    if doc_type == "GST":
+        tid = resolve_primary_tax_id(ext, doc_type)
+        return bool(tid and GSTIN_REGEX.match(tid))
+    if doc_type == "PAN":
+        tid = resolve_primary_tax_id(ext, doc_type)
+        return bool(tid and PAN_REGEX.match(tid))
+    return True
 
 
 def _core_name(name: str) -> str:
@@ -130,10 +147,12 @@ def evaluate_cross_document_case(
     max_unconfirmed_pan_diff = int(x_rules.get("max_unconfirmed_pan_diff", 1))
     knockout_min_ocr_conf = float(x_rules.get("knockout_min_ocr_confidence", 0.85))
 
-    # 1. Checklist completeness (X_MISSING_REQUIRED_DOC)
+    # 1. Checklist completeness (X_MISSING_REQUIRED_DOC) — requires valid GSTIN/PAN
     required_map = policy.get("required_documents", {})
     required_docs = required_map.get(vendor_entity_type.upper(), [])
-    received_types = {doc["doc_type"] for doc in documents}
+    received_types = {
+        doc["doc_type"] for doc in documents if doc_satisfies_checklist(doc)
+    }
 
     missing_docs = [req for req in required_docs if req not in received_types]
     if missing_docs:
@@ -166,11 +185,11 @@ def evaluate_cross_document_case(
         if doc_type in NON_IDENTITY_DOC_TYPES:
             continue
 
-        org_name = (ext.get("organization_name") or "").strip()
+        org_name = resolve_organization_name(ext)
         if org_name:
             doc_names.append((doc_id, doc_type, org_name))
 
-        tax_id = (ext.get("tax_id") or "").strip().upper().replace(" ", "")
+        tax_id = resolve_primary_tax_id(ext, doc_type) or ""
         if PAN_REGEX.match(tax_id):
             pan_entries.append((doc_id, tax_id, tax_ev))
         elif GSTIN_REGEX.match(tax_id):

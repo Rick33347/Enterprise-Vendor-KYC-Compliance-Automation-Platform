@@ -1,7 +1,7 @@
 import hashlib
 import json
 import re
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -10,11 +10,27 @@ from app.schemas.extraction import (
     DocumentExtraction,
     FieldEvidence,
     RuleFlag,
+    resolve_organization_name,
+    resolve_primary_tax_id,
 )
 from app.services.cross_doc_rules import normalize_doc_type
 from app.services.verification_service import screen_sanctions, verify_tax_registry
 
 POLICY_PATH = Path(__file__).resolve().parent.parent / "config" / "policy.json"
+
+_DATE_INPUT_FORMATS = (
+    "%Y-%m-%d",
+    "%d-%m-%Y",
+    "%d/%m/%Y",
+    "%d.%m.%Y",
+    "%d %b %Y",
+    "%d %B %Y",
+    "%d-%b-%Y",
+    "%d-%B-%Y",
+    "%b %d, %Y",
+    "%B %d, %Y",
+    "%m/%d/%Y",
+)
 
 
 def load_policy() -> dict:
@@ -64,6 +80,41 @@ def _parse_evidence(raw: Optional[dict]) -> Optional[FieldEvidence]:
         return None
 
 
+def _parse_date_string(raw: str) -> Optional[date]:
+    cleaned = " ".join((raw or "").strip().split())
+    for fmt in _DATE_INPUT_FORMATS:
+        try:
+            return datetime.strptime(cleaned, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _compute_derived_confidence(
+    ocr_stats: Optional[dict],
+    reg_status: Optional[str],
+    printed_status: Optional[str],
+) -> Optional[int]:
+    """Observational confidence derived from OCR quality + deterministic checks (never LLM score)."""
+    if not ocr_stats:
+        return None
+    if ocr_stats.get("ocr_span_count", 0) == 0:
+        base = 100.0
+    elif ocr_stats.get("avg_confidence") is not None:
+        base = float(ocr_stats["avg_confidence"]) * 100.0
+    else:
+        return None
+
+    if reg_status == "CHECKSUM_FAIL":
+        base -= 20.0
+    elif reg_status in {"INVALID_FORMAT", "MISSING"}:
+        base -= 15.0
+    if printed_status in {"CANCELLED", "SUSPENDED"}:
+        base -= 10.0
+
+    return max(0, min(100, int(round(base))))
+
+
 def evaluate_compliance(
     extracted: DocumentExtraction,
     evidence: Optional[dict] = None,
@@ -84,14 +135,16 @@ def evaluate_compliance(
     doc_type_ev = _parse_evidence(ev_map.get("document_type"))
     dates_ev = ev_map.get("important_dates") or {}
 
+    org_name = resolve_organization_name(extracted)
     canonical_doc_type = normalize_doc_type(extracted.document_type)
+    primary_tax_id = resolve_primary_tax_id(extracted, canonical_doc_type)
     expiring_types = {t.upper() for t in active_policy.get("expiring_doc_types", [])}
 
     # ---------------------------------------------------------
     # LAYER 1: Document Hygiene & Triage
     # ---------------------------------------------------------
 
-    # 1a. Real OCR Confidence Rule (runs only on OCR'd pages)
+    # 1. Real OCR Confidence Rule (runs only on OCR'd pages)
     ocr_rule = rules.get("ocr_confidence", {})
     if ocr_rule.get("enabled", True) and ocr_stats and ocr_stats.get("ocr_span_count", 0) > 0:
         candidates: list[tuple[str, float, Optional[FieldEvidence]]] = []
@@ -144,43 +197,10 @@ def evaluate_compliance(
                     )
                 )
 
-    # 1b. AI Extraction Confidence Rule (kept until Step 4 test cleanup)
-    conf_rule = rules.get("confidence", {})
-    if conf_rule.get("enabled", True):
-        conf = extracted.confidence_score
-        if conf < conf_rule["critical_low"]:
-            p = int(conf_rule["high_penalty"])
-            score -= p
-            flags.append(
-                RuleFlag(
-                    rule_id="LOW_AI_CONFIDENCE",
-                    severity="HIGH",
-                    message=(
-                        f"AI extraction confidence ({conf}%) is below the critical "
-                        f"threshold of {conf_rule['critical_low']}%. Manual verification required."
-                    ),
-                    penalty=p,
-                )
-            )
-        elif conf < conf_rule["min_acceptable"]:
-            p = int(conf_rule["medium_penalty"])
-            score -= p
-            flags.append(
-                RuleFlag(
-                    rule_id="MODERATE_AI_CONFIDENCE",
-                    severity="MEDIUM",
-                    message=(
-                        f"AI extraction confidence ({conf}%) is below the policy "
-                        f"target of {conf_rule['min_acceptable']}%."
-                    ),
-                    penalty=p,
-                )
-            )
-
     # 2. Organization / Entity Presence Rule
     org_rule = rules.get("organization_presence", {})
     if org_rule.get("enabled", True):
-        if not extracted.organization_name or not extracted.organization_name.strip():
+        if not org_name:
             p = int(org_rule["penalty"])
             score -= p
             flags.append(
@@ -215,57 +235,101 @@ def evaluate_compliance(
                 )
             )
 
-    # 4. Document Date Freshness Rule (only for expiring document types)
+    # 4. Printed Registration Status Check (routed to review; uncorroborated OCR/LLM text)
+    if extracted.printed_status in {"CANCELLED", "SUSPENDED"}:
+        flags.append(
+            RuleFlag(
+                rule_id="L1_PRINTED_STATUS_INACTIVE",
+                severity="HIGH",
+                message=(
+                    f"Document prints status '{extracted.printed_status}'. "
+                    "Verify against the official registry before approval."
+                ),
+                evidence=tax_ev,
+                penalty=0,
+            )
+        )
+
+    # 5. Document Date Freshness Rule (only for expiring types; prefers typed expiry date)
     date_rule = rules.get("date_freshness", {})
     if date_rule.get("enabled", True) and canonical_doc_type in expiring_types:
-        current_year = effective_date.year
-        max_age = date_rule["max_age_years"]
-        years_found: list[int] = []
-        year_to_date: dict[int, str] = {}
+        expiry_entries: list[tuple[date, str]] = []
+        for td in extracted.typed_dates or []:
+            if td.date_type == "expiry":
+                parsed_dt = _parse_date_string(td.value)
+                if parsed_dt is not None:
+                    expiry_entries.append((parsed_dt, td.value))
 
-        for date_str in extracted.important_dates or []:
-            matches = re.findall(r"\b(19\d{2}|20\d{2})\b", str(date_str))
-            for y in matches:
-                year_int = int(y)
-                years_found.append(year_int)
-                year_to_date.setdefault(year_int, str(date_str))
-
-        if not years_found:
-            p = int(date_rule["missing_date_penalty"])
-            score -= p
-            flags.append(
-                RuleFlag(
-                    rule_id="MISSING_DATES",
-                    severity="LOW",
-                    message="No verifiable dates were found to confirm document freshness.",
-                    penalty=p,
-                )
-            )
-        else:
-            most_recent_year = max(years_found)
-            if current_year - most_recent_year > max_age:
+        if expiry_entries:
+            latest_expiry, raw_expiry = max(expiry_entries, key=lambda item: item[0])
+            if latest_expiry < effective_date:
                 p = int(date_rule["stale_penalty"])
                 score -= p
-                stale_date_key = year_to_date.get(most_recent_year, "")
                 flags.append(
                     RuleFlag(
                         rule_id="STALE_DOCUMENT",
                         severity="MEDIUM",
                         message=(
-                            f"Most recent document year ({most_recent_year}) exceeds "
-                            f"the maximum policy age of {max_age} years."
+                            f"Document expiry date ({latest_expiry.isoformat()}) is before "
+                            f"evaluation date ({effective_date.isoformat()})."
                         ),
-                        evidence=_parse_evidence(dates_ev.get(stale_date_key)),
+                        evidence=_parse_evidence(dates_ev.get(raw_expiry)),
                         penalty=p,
                     )
                 )
+        else:
+            current_year = effective_date.year
+            max_age = date_rule["max_age_years"]
+            years_found: list[int] = []
+            year_to_date: dict[int, str] = {}
+
+            date_candidates = list(extracted.important_dates or []) + [
+                td.value for td in (extracted.typed_dates or []) if td.value
+            ]
+            for date_str in date_candidates:
+                matches = re.findall(r"\b(19\d{2}|20\d{2})\b", str(date_str))
+                for y in matches:
+                    year_int = int(y)
+                    years_found.append(year_int)
+                    year_to_date.setdefault(year_int, str(date_str))
+
+            if not years_found:
+                p = int(date_rule["missing_date_penalty"])
+                score -= p
+                flags.append(
+                    RuleFlag(
+                        rule_id="MISSING_DATES",
+                        severity="LOW",
+                        message="No verifiable dates were found to confirm document freshness.",
+                        penalty=p,
+                    )
+                )
+            else:
+                most_recent_year = max(years_found)
+                if current_year - most_recent_year > max_age:
+                    p = int(date_rule["stale_penalty"])
+                    score -= p
+                    stale_date_key = year_to_date.get(most_recent_year, "")
+                    flags.append(
+                        RuleFlag(
+                            rule_id="STALE_DOCUMENT",
+                            severity="MEDIUM",
+                            message=(
+                                f"Most recent document year ({most_recent_year}) exceeds "
+                                f"the maximum policy age of {max_age} years."
+                            ),
+                            evidence=_parse_evidence(dates_ev.get(stale_date_key)),
+                            penalty=p,
+                        )
+                    )
 
     # ---------------------------------------------------------
     # LAYER 2: Tax / Corporate Registry Format Validation
     # ---------------------------------------------------------
+    reg_status: Optional[str] = None
     reg_rule = rules.get("tax_registry_verification", {})
     if reg_rule.get("enabled", True):
-        reg_result = verify_tax_registry(extracted.tax_id, extracted.document_type)
+        reg_result = verify_tax_registry(primary_tax_id, extracted.document_type)
         reg_status = reg_result["status"]
 
         if reg_status == "MISSING":
@@ -321,7 +385,7 @@ def evaluate_compliance(
     # ---------------------------------------------------------
     sanctions_rule = rules.get("sanctions_screening", {})
     if sanctions_rule.get("enabled", True):
-        screen_result = screen_sanctions(extracted.organization_name)
+        screen_result = screen_sanctions(org_name)
         if screen_result["hit"]:
             p = int(sanctions_rule["hit_penalty"])
             score -= p
@@ -330,7 +394,7 @@ def evaluate_compliance(
                     rule_id="L3_SANCTIONS_MATCH",
                     severity="HIGH",
                     message=(
-                        f"Organization '{extracted.organization_name}' matched a "
+                        f"Organization '{org_name}' matched a "
                         f"sanctions/defaulter watchlist entry ('{screen_result['matched_term']}', "
                         f"{screen_result['match_score']}% {screen_result['match_method']} match)."
                     ),
@@ -352,4 +416,9 @@ def evaluate_compliance(
         knockout_triggered=knockout_triggered,
         flags=flags,
         extracted_data=extracted,
+        derived_confidence=_compute_derived_confidence(
+            ocr_stats,
+            reg_status,
+            extracted.printed_status,
+        ),
     )

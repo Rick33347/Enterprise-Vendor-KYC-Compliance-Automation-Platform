@@ -23,7 +23,7 @@ from app.schemas.vendor import (
     VendorSummaryOut,
 )
 from app.services.AI_extractor import extract_structured_data
-from app.services.cross_doc_rules import normalize_doc_type
+from app.services.cross_doc_rules import doc_satisfies_checklist, normalize_doc_type
 from app.services.document_parser import DocumentParseError, parse_document
 from app.services.evidence_service import build_field_evidence
 from app.services.rule_engine import evaluate_compliance, load_policy
@@ -52,7 +52,12 @@ def _get_vendor_or_404(vendor_id: int, db: Session) -> Vendor:
 def _build_checklist(vendor: Vendor, policy: dict) -> VendorChecklistOut:
     required_map = policy.get("required_documents", {})
     required = list(required_map.get(vendor.entity_type.upper(), []))
-    received_set = {doc.doc_type for doc in vendor.documents}
+    received_set = {
+        doc.doc_type
+        for doc in vendor.documents
+        if doc_satisfies_checklist({"doc_type": doc.doc_type, "extracted": doc.extracted_json})
+    }
+
     received = sorted(received_set)
     missing = [doc_type for doc_type in required if doc_type not in received_set]
     extra = sorted(received_set - set(required))

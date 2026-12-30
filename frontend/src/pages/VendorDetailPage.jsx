@@ -665,7 +665,7 @@ export default function VendorDetailPage({ vendorId, onBack, onVendorUpdated }) 
                       key: "confidence_score",
                       label: "AI Confidence",
                       value:
-                        ext.confidence_score !== undefined
+                        ext.confidence_score != null
                           ? `${ext.confidence_score}%`
                           : "—",
                       evidence: null,

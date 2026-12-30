@@ -4,7 +4,12 @@ from typing import Optional
 
 from rapidfuzz import fuzz
 
-from app.schemas.extraction import DocumentExtraction, FieldEvidence
+from app.schemas.extraction import (
+    DocumentExtraction,
+    FieldEvidence,
+    resolve_organization_name,
+    resolve_primary_tax_id,
+)
 from app.services.document_parser import PageArtifact, ParsedDocument, TextSpan
 
 _DOC_TYPE_HINTS: dict[str, tuple[str, ...]] = {
@@ -25,6 +30,11 @@ _DOC_TYPE_HINTS: dict[str, tuple[str, ...]] = {
         "corporateidentitynumber",
         "cin",
     ),
+    "udyam": ("udyamregistration", "udyam"),
+    "msme": ("msme", "microsmallandmedium"),
+    "partnership": ("partnershipdeed", "llpagreement"),
+    "bank statement": ("bankstatement", "statementofaccount", "accountstatement"),
+    "shop and establishment": ("shopandestablishment", "shopsandestablishments"),
     "trade license": ("tradelicense", "municipallicense"),
     "cancelled cheque": ("ifsc", "micr", "cheque", "pay"),
     "invoice": ("taxinvoice", "invoice"),
@@ -96,7 +106,6 @@ def _ground_by_query(
             exact_matches.append((len(s_compact), -span.confidence, span))
             continue
 
-        # Short strings (<4 chars) shouldn't fuzzy-match unrelated lines
         if len(q_compact) < 4:
             continue
 
@@ -110,7 +119,6 @@ def _ground_by_query(
                 best_fuzzy = candidate
 
     if exact_matches:
-        # Prefer tightest line match, then highest OCR confidence
         exact_matches.sort(key=lambda item: (item[0], item[1]))
         return _to_evidence(exact_matches[0][2], page_map, 100.0)
 
@@ -148,7 +156,6 @@ def _date_compact_variants(date_str: str) -> list[str]:
             ]
         )
 
-    # Preserve order while deduplicating
     seen: set[str] = set()
     unique: list[str] = []
     for v in variants:
@@ -201,7 +208,6 @@ def ground_document_type(
                 None,
             )
             if matched_idx is not None:
-                # Prefer stronger header phrases (earlier in hints), then page order, then OCR confidence
                 candidate = (matched_idx, span.page, -span.confidence, span)
                 if best_span is None or candidate[:3] < best_span[:3]:
                     best_span = candidate
@@ -211,31 +217,43 @@ def ground_document_type(
     return _ground_by_query(doc_type, spans, page_map, min_score=80.0)
 
 
-
 def build_field_evidence(
     extracted: DocumentExtraction,
     parsed_doc: ParsedDocument,
 ) -> dict:
     """
-    Ground each LLM-extracted field onto its best-matching OCR/PDF text span.
+    Ground each extracted field onto its best-matching OCR/PDF text span.
     Returns a JSON-serializable dict stored under extracted_json['_evidence'].
     """
     page_map = {p.page_num: p for p in parsed_doc.pages}
     spans = parsed_doc.spans
 
+    org_name = resolve_organization_name(extracted)
+    primary_tax_id = resolve_primary_tax_id(extracted)
+
     org_ev = (
-        _ground_by_query(extracted.organization_name, spans, page_map, min_score=75.0)
-        if extracted.organization_name
+        _ground_by_query(org_name, spans, page_map, min_score=75.0)
+        if org_name
         else None
     )
     tax_ev = (
-        _ground_by_query(extracted.tax_id, spans, page_map, min_score=82.0)
-        if extracted.tax_id
+        _ground_by_query(primary_tax_id, spans, page_map, min_score=82.0)
+        if primary_tax_id
         else None
     )
     doc_type_ev = (
         ground_document_type(extracted.document_type, spans, page_map)
         if extracted.document_type
+        else None
+    )
+    bank_ev = (
+        _ground_by_query(extracted.bank_account, spans, page_map, min_score=90.0)
+        if extracted.bank_account
+        else None
+    )
+    ifsc_ev = (
+        _ground_by_query(extracted.ifsc, spans, page_map, min_score=90.0)
+        if extracted.ifsc
         else None
     )
 
@@ -245,9 +263,17 @@ def build_field_evidence(
         if ev is not None:
             dates_ev[raw_date] = ev.model_dump()
 
+    for td in extracted.typed_dates or []:
+        if td.value and td.value not in dates_ev:
+            ev = ground_date(td.value, spans, page_map)
+            if ev is not None:
+                dates_ev[td.value] = ev.model_dump()
+
     return {
         "organization_name": org_ev.model_dump() if org_ev else None,
         "tax_id": tax_ev.model_dump() if tax_ev else None,
         "document_type": doc_type_ev.model_dump() if doc_type_ev else None,
         "important_dates": dates_ev,
+        "bank_account": bank_ev.model_dump() if bank_ev else None,
+        "ifsc": ifsc_ev.model_dump() if ifsc_ev else None,
     }

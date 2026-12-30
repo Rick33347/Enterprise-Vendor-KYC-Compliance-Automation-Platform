@@ -5,7 +5,12 @@ from typing import Any, Optional
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.schemas.extraction import DocumentExtraction
+from app.schemas.extraction import (
+    DocumentExtraction,
+    VALID_DOCUMENT_TYPES,
+    resolve_primary_tax_id,
+)
+
 from app.services.cross_doc_rules import evaluate_cross_document_case, normalize_doc_type
 from app.services.rule_engine import (
     compute_policy_hash,
@@ -28,6 +33,17 @@ CANONICAL_TO_POLICY_LABEL = {
     "BANK_STATEMENT": "Bank Statement",
     "SHOP_ESTABLISHMENT": "Shop and Establishment Certificate",
 }
+
+def coerce_legacy_document_type(raw_doc_type: Optional[str]) -> str:
+    """Coerce pre-4.2 free-text DB labels (e.g. 'Tax Form') to the closed enum."""
+    raw = (raw_doc_type or "").strip()
+    if raw in VALID_DOCUMENT_TYPES:
+        return raw
+    canonical = normalize_doc_type(raw)
+    if canonical != "OTHER" and canonical in CANONICAL_TO_POLICY_LABEL:
+        return CANONICAL_TO_POLICY_LABEL[canonical]
+    return "Other"
+
 
 
 
@@ -143,16 +159,30 @@ def evaluate_vendor_case(
         evidence_map = raw_json.get("_evidence")
         ocr_stats = raw_json.get("_ocr_stats")
         clean_fields = {k: v for k, v in raw_json.items() if not k.startswith("_")}
+        clean_fields["document_type"] = coerce_legacy_document_type(
+            clean_fields.get("document_type")
+        )
+        for list_key in ("important_dates", "typed_dates", "ids"):
+            if list_key in clean_fields and clean_fields[list_key] is None:
+                clean_fields[list_key] = []
 
         extracted = DocumentExtraction(**clean_fields)
         eval_extracted = apply_canonical_label(extracted, doc["doc_type"])
 
-        # Substitute Tier 1 auto-repaired GSTIN before document-level validation so
-        # checksum errors clear naturally and repaired IDs are re-screened against CANCELLED.
+        # Substitute Tier 1 auto-repaired GSTIN in both tax_id and ids before layer checks.
         if doc_id is not None and doc_id in cross_result.repaired_tax_ids:
+            repaired = cross_result.repaired_tax_ids[doc_id]
+            old_primary = resolve_primary_tax_id(clean_fields, doc["doc_type"])
+            updated_ids = [
+                entry.model_copy(update={"value": repaired})
+                if old_primary and entry.value.strip().upper().replace(" ", "") == old_primary
+                else entry
+                for entry in eval_extracted.ids
+            ]
             eval_extracted = eval_extracted.model_copy(
-                update={"tax_id": cross_result.repaired_tax_ids[doc_id]}
+                update={"tax_id": repaired, "ids": updated_ids}
             )
+
 
         doc_report = evaluate_compliance(
             eval_extracted,

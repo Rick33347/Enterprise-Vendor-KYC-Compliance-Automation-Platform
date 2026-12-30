@@ -1,5 +1,5 @@
 {
-  "policy_version": "1.4.0",
+  "policy_version": "1.5.0",
   "base_score": 100,
   "verdict_thresholds": {
     "approved_min_score": 80,
@@ -24,7 +24,8 @@
     "LOW_OCR_CONFIDENCE",
     "X_MISSING_REQUIRED_DOC",
     "X_PAN_GSTIN_UNCONFIRMED_MISMATCH",
-    "X_IDENTITY_SWAP_SUSPECTED"
+    "X_IDENTITY_SWAP_SUSPECTED",
+    "L1_PRINTED_STATUS_INACTIVE"
   ],
   "rules": {
     "cross_document_rules": {
@@ -47,7 +48,9 @@
       "high_penalty": 25
     },
     "confidence": {
-      "enabled": true,
+      "enabled": false,
+      "deprecated": true,
+      "note": "Removed from scoring in 1.5.0; replaced by OCR confidence and deterministic checks.",
       "min_acceptable": 80,
       "critical_low": 60,
       "medium_penalty": 15,
