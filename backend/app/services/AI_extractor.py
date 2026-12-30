@@ -56,10 +56,15 @@ def extract_structured_data(text: str) -> DocumentExtraction:
                     "  * 'Contract' — if the document is an agreement or contract\n"
                     "  * 'Other' — only if none of the labels above fit\n\n"
                     "STRUCTURED FIELD RULES:\n"
+                    "- For list fields (`important_dates`, `typed_dates`, `ids`), return an array (`[]` when none exist, not null).\n"
                     "- Populate `legal_name` and `trade_name` separately when printed; put the primary name in `organization_name`.\n"
-                    "- Populate `ids` with `{id_type, value, role}`. On invoices, tag the seller's GSTIN/PAN as role='supplier' and the customer's as role='buyer'. Put ONLY the supplier/entity ID in `tax_id` (never the buyer ID).\n"
-                    "- Populate `typed_dates` with `{date_type, value}` (`issue`, `registration`, `incorporation`, `expiry`, `invoice`, `other`) and mirror all raw date strings in `important_dates`.\n"
-                    "- Extract `address`, `state`, `bank_account`, `ifsc`, and `printed_status` (only when status text like Active/Cancelled/Suspended is literally printed)."
+                    "- Populate `ids` with `{id_type, value, role}` using ONLY these exact enum values:\n"
+                    "  * `id_type`: 'GSTIN', 'PAN', 'CIN', 'UDYAM', 'IFSC', 'BANK_ACCOUNT', or 'OTHER' (use 'UDYAM' for 'Udyam Reg No', never copy the printed label).\n"
+                    "  * `role`: 'supplier', 'buyer', 'entity', 'bank', or 'unknown'. On invoices, tag the seller's GSTIN/PAN as 'supplier' and the customer's as 'buyer'.\n"
+                    "- Mirror the primary entity/supplier GSTIN, PAN, or CIN into `tax_id` (keep `tax_id` null on Udyam or cheque docs without one, and never put a buyer ID in `tax_id`).\n"
+                    "- Populate `typed_dates` with `{date_type, value}` using ONLY `date_type` values 'issue', 'registration', 'incorporation', 'expiry', 'invoice', or 'other', and mirror raw date strings in `important_dates`.\n"
+                    "- Extract `address`, `state`, `bank_account`, `ifsc`, and `printed_status` ('ACTIVE', 'CANCELLED', 'SUSPENDED', 'PROVISIONAL', 'UNKNOWN', or null) only when explicitly printed; do not infer `state` from ID prefixes."
+
                 ),
             },
             {

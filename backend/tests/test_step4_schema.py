@@ -131,3 +131,24 @@ def test_derived_confidence_uses_ocr_stats_not_llm():
     ocr_stats = {"ocr_span_count": 5, "avg_confidence": 0.88}
     assert evaluate_compliance(doc, ocr_stats=ocr_stats).derived_confidence == 88
     assert evaluate_compliance(doc, ocr_stats=None).derived_confidence is None
+
+def test_null_list_fields_coerce_to_empty_lists():
+    doc = DocumentExtraction(
+        organization_name=h.VENDOR,
+        document_type="PAN Card",
+        important_dates=None,
+        typed_dates=None,
+        ids=None,
+    )
+    assert doc.important_dates == []
+    assert doc.typed_dates == []
+    assert doc.ids == []
+
+def test_resolve_primary_tax_id_skips_non_registry_ids():
+    extracted = {
+        "document_type": "Udyam Registration Certificate",
+        "tax_id": None,
+        "ids": [{"id_type": "UDYAM", "value": "UDYAM-MH-12-0012345", "role": "entity"}],
+    }
+    assert resolve_primary_tax_id(extracted, "UDYAM") is None
+

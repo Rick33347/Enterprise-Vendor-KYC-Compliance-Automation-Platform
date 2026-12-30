@@ -50,5 +50,6 @@ backend/generate_phase0_tests.py
 backend/generate_phase1_test.py
 backend/test_samples/
 
-# Uploaded vendor documents saved at runtime
-backend/uploads/
+# Synthetic evaluation harness reports & optional rendered samples
+backend/eval/reports/
+

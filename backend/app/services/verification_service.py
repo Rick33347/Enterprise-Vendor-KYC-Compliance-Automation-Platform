@@ -230,6 +230,35 @@ def verify_tax_registry(tax_id: str | None, document_type: str | None = None) ->
         "detail": f"Extracted ID '{cleaned}' does not match a valid GSTIN, PAN, or CIN format.",
     }
 
+_COMPACT_LEGAL_SUFFIXES = (
+    "PRIVATELIMITED",
+    "PRIVATELTD",
+    "PVTLIMITED",
+    "PVTLTD",
+    "LIMITED",
+    "CORPORATION",
+    "COMPANY",
+    "CORP",
+    "LTD",
+    "LLP",
+    "OPC",
+    "LLC",
+    "PLC",
+    "PVT",
+)
+
+
+def _strip_compact_suffixes(compact: str) -> str:
+    """Strip glued trailing legal-form suffixes when OCR drops whitespace."""
+    out = compact
+    while True:
+        matched = next(
+            (s for s in _COMPACT_LEGAL_SUFFIXES if out.endswith(s) and len(out) - len(s) >= 4),
+            None,
+        )
+        if not matched:
+            return out
+        out = out[: -len(matched)]
 
 def screen_sanctions(organization_name: str | None, threshold: int = 88) -> dict:
     """Normalized + fuzzy watchlist screening with whole-word phrase matching."""
@@ -237,14 +266,14 @@ def screen_sanctions(organization_name: str | None, threshold: int = 88) -> dict
         return {"hit": False, "matched_term": None, "match_score": 0, "match_method": None}
 
     name_core = _sanctions_core(organization_name)
-    name_compact = re.sub(r"[^A-Z0-9]", "", name_core)
+    name_compact = _strip_compact_suffixes(re.sub(r"[^A-Z0-9]", "", name_core))
     if not name_core:
         return {"hit": False, "matched_term": None, "match_score": 0, "match_method": None}
 
     best_match: dict | None = None
     for entry in SANCTIONS_WATCHLIST:
         entry_core = _sanctions_core(entry)
-        entry_compact = re.sub(r"[^A-Z0-9]", "", entry_core)
+        entry_compact = _strip_compact_suffixes(re.sub(r"[^A-Z0-9]", "", entry_core))
         if not entry_core:
             continue
 

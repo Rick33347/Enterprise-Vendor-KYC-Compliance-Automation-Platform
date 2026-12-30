@@ -1,5 +1,5 @@
 from typing import Any, Literal, Optional, get_args
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 DocumentTypeLabel = Literal[
     "GST Certificate",
@@ -24,12 +24,23 @@ DateType = Literal["issue", "registration", "incorporation", "expiry", "invoice"
 PrintedStatus = Literal["ACTIVE", "CANCELLED", "SUSPENDED", "PROVISIONAL", "UNKNOWN"]
 
 
+
 class ExtractedId(BaseModel):
     """Identifier with its party role so invoices never confuse buyer and supplier IDs."""
 
-    id_type: IdType
+    id_type: IdType = Field(
+        ...,
+        description=(
+            "EXACTLY one of: 'GSTIN', 'PAN', 'CIN', 'UDYAM', 'IFSC', 'BANK_ACCOUNT', 'OTHER'. "
+            "Map labels like 'Udyam Reg No' to 'UDYAM' and 'Account No' to 'BANK_ACCOUNT'."
+        ),
+    )
     value: str
-    role: IdRole = "entity"
+    role: IdRole = Field(
+        default="entity",
+        description="EXACTLY one of: 'supplier', 'buyer', 'entity', 'bank', 'unknown'.",
+    )
+
 
 
 class TypedDate(BaseModel):
@@ -68,9 +79,9 @@ class DocumentExtraction(BaseModel):
         default_factory=list,
         description="All critical date strings appearing on the document (legacy summary list).",
     )
-    typed_dates: list[TypedDate] = Field(
+    typed_dates: Optional[list[TypedDate]] = Field(
         default_factory=list,
-        description="Dates labeled as issue, registration, incorporation, expiry, invoice, or other.",
+        description="Dates labeled as issue, registration, incorporation, expiry, invoice, or other (use [] if none).",
     )
     tax_id: Optional[str] = Field(
         default=None,
@@ -79,9 +90,9 @@ class DocumentExtraction(BaseModel):
             "On invoices, use ONLY the supplier/seller ID, never the buyer ID."
         ),
     )
-    ids: list[ExtractedId] = Field(
+    ids: Optional[list[ExtractedId]] = Field(
         default_factory=list,
-        description="All tax, corporate, or bank identifiers on the document with their party role.",
+        description="All tax, corporate, or bank identifiers on the document with their party role (use [] if none).",
     )
     address: Optional[str] = Field(
         default=None,
@@ -113,6 +124,11 @@ class DocumentExtraction(BaseModel):
             "Scoring ignores LLM self-reported confidence."
         ),
     )
+    @field_validator("important_dates", "typed_dates", "ids", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: Any) -> Any:
+        return [] if value is None else value
+
 
 
 def _get_attr(obj: Any, key: str, default: Any = None) -> Any:
@@ -147,7 +163,7 @@ def resolve_primary_tax_id(extracted: Any, canonical_doc_type: Optional[str] = N
         "PAN": ("PAN", "GSTIN", "CIN"),
         "INCORPORATION": ("CIN", "PAN", "GSTIN"),
         "INVOICE": ("GSTIN", "PAN", "CIN"),
-    }.get(doc, ("GSTIN", "PAN", "CIN", "UDYAM"))
+    }.get(doc, ("GSTIN", "PAN", "CIN"))
 
     buyer_values: set[str] = set()
     eligible: list[tuple[str, str, str]] = []  # (id_type, cleaned_value, role)
@@ -161,7 +177,7 @@ def resolve_primary_tax_id(extracted: Any, canonical_doc_type: Optional[str] = N
         if role == "buyer":
             buyer_values.add(val)
             continue
-        if role == "bank" or id_type in {"BANK_ACCOUNT", "IFSC", "OTHER"}:
+        if role == "bank" or id_type in {"UDYAM", "BANK_ACCOUNT", "IFSC", "OTHER"}:
             continue
         if doc == "INVOICE" and role != "supplier":
             continue

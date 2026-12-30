@@ -8,6 +8,8 @@ from app.services.verification_service import (
 )
 from tests.helpers import GSTIN, PAN, make_gstin
 
+def test_sanctions_matches_when_ocr_drops_spaces():
+    assert screen_sanctions("OffshoreHoldingsLimited")["hit"] is True
 
 def test_valid_gstin_passes_checksum():
     assert gstin_checksum_valid(GSTIN)
